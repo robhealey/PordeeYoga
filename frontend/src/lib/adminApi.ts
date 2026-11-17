@@ -32,6 +32,7 @@ export interface InstructorRow {
   user_id: number | null;
   user_name?: string | null;
   has_line?: number | null;
+  upcoming_count?: number;
 }
 
 export interface SessionRow {
@@ -237,6 +238,7 @@ export const adminApi = {
     request<{ classType: ClassTypeRow }>(`/class-types/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
 
   listInstructors: () => request<{ instructors: InstructorRow[] }>("/instructors"),
+  deleteInstructor: (id: number) => request<{ ok: boolean }>(`/instructors/${id}`, { method: "DELETE" }),
   createInstructor: (body: { name: string; bio?: string }) =>
     request<{ instructor: InstructorRow }>("/instructors", { method: "POST", body: JSON.stringify(body) }),
   updateInstructor: (id: number, body: { userId?: number | null; name?: string }) =>
@@ -316,7 +318,14 @@ export const adminApi = {
   },
   updateMemberPackage: (
     id: number,
-    body: { creditsTotal?: number | null; creditsUsed?: number; expiresAt?: string | null; status?: string }
+    body: {
+      creditsTotal?: number | null;
+      creditsUsed?: number;
+      expiresAt?: string | null;
+      status?: string;
+      purchasedAt?: string;
+      activatedAt?: string;
+    }
   ) => request<{ memberPackage: MemberPackageRow }>(`/member-packages/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteMemberPackage: (id: number) =>
     request<{ ok: boolean; deleted: boolean; cancelled: boolean }>(`/member-packages/${id}`, { method: "DELETE" }),

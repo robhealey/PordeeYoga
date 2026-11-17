@@ -309,6 +309,19 @@ function InstructorsTab() {
     load();
   }
 
+  async function remove(i: InstructorRow) {
+    const warning = i.upcoming_count
+      ? `\n\n${i.name} is teaching ${i.upcoming_count} upcoming class${i.upcoming_count === 1 ? "" : "es"}. Those classes will stay on the schedule with no instructor.`
+      : "";
+    if (!window.confirm(`Delete instructor ${i.name}?${warning}`)) return;
+    try {
+      await adminApi.deleteInstructor(i.id);
+    } catch (e) {
+      window.alert(String(e));
+    }
+    load();
+  }
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     await adminApi.createInstructor({ name });
@@ -360,6 +373,9 @@ function InstructorsTab() {
                 ))}
               </select>
             </label>
+            <button onClick={() => void remove(i)} className="text-sm text-red-500 underline">
+              Delete
+            </button>
           </li>
         ))}
       </ul>
@@ -749,6 +765,11 @@ function SessionsTab() {
 
 const STUDIO_TZ = "Asia/Bangkok";
 const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/** Studio-local YYYY-MM-DD for a stored timestamp; SQLite's "YYYY-MM-DD HH:MM:SS" defaults are UTC. */
+function studioDateKey(ts: string): string {
+  return tzDateKey(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(ts) ? `${ts.replace(" ", "T")}Z` : ts);
+}
 
 function tzDateKey(iso: string): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: STUDIO_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(
@@ -1189,7 +1210,7 @@ function MembersTab() {
   const [editingMember, setEditingMember] = useState(false);
   const [memberForm, setMemberForm] = useState({ displayName: "", phone: "", dateOfBirth: "", notes: "" });
   const [editingPkgId, setEditingPkgId] = useState<number | null>(null);
-  const [pkgForm, setPkgForm] = useState({ total: "", used: "", expires: "", status: "active", activationDeadline: "" });
+  const [pkgForm, setPkgForm] = useState({ total: "", used: "", expires: "", status: "active", activationDeadline: "", purchased: "", started: "" });
   const [extendingPkgId, setExtendingPkgId] = useState<number | null>(null);
   const [extendForm, setExtendForm] = useState({ days: "", reason: "" });
   const [extending, setExtending] = useState(false);
@@ -1223,7 +1244,20 @@ function MembersTab() {
       expires: mp.expires_at ? mp.expires_at.slice(0, 10) : "",
       status: mp.status === "expired" || mp.status === "cancelled" ? mp.status : "active",
       activationDeadline: mp.activation_deadline ?? "",
+      purchased: studioDateKey(mp.purchased_at),
+      started: mp.activated_at ? studioDateKey(mp.activated_at) : "",
     });
+  }
+
+  /** Changing the start date moves the expiry by the same number of days, keeping the validity length. */
+  function changeStartDate(value: string) {
+    const prev = pkgForm.started;
+    let expires = pkgForm.expires;
+    if (prev && value && expires) {
+      const deltaDays = (Date.parse(value) - Date.parse(prev)) / 86_400_000;
+      expires = new Date(Date.parse(expires) + deltaDays * 86_400_000).toISOString().slice(0, 10);
+    }
+    setPkgForm({ ...pkgForm, started: value, expires });
   }
 
   async function savePackage(mp: MemberPackageRow) {
@@ -1235,6 +1269,10 @@ function MembersTab() {
         creditsUsed: Number(pkgForm.used || 0),
         expiresAt: pkgForm.expires ? new Date(`${pkgForm.expires}T23:59:59`).toISOString() : null,
         status: pkgForm.status,
+        ...(pkgForm.purchased && pkgForm.purchased !== studioDateKey(mp.purchased_at) ? { purchasedAt: pkgForm.purchased } : {}),
+        ...(pkgForm.started && pkgForm.started !== (mp.activated_at ? studioDateKey(mp.activated_at) : "")
+          ? { activatedAt: pkgForm.started }
+          : {}),
       });
       // Applied after the edit above, since setting a deadline recomputes the expiry.
       if (pkgForm.activationDeadline !== (mp.activation_deadline ?? "")) {
@@ -1785,6 +1823,14 @@ function MembersTab() {
                                 <label className="text-xs text-sage-500">
                                   Classes used
                                   <input type="number" min={0} value={pkgForm.used} onChange={(e) => setPkgForm({ ...pkgForm, used: e.target.value })} className="block w-24 border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
+                                </label>
+                                <label className="text-xs text-sage-500">
+                                  Purchased
+                                  <input type="date" required value={pkgForm.purchased} onChange={(e) => setPkgForm({ ...pkgForm, purchased: e.target.value })} className="block border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
+                                </label>
+                                <label className="text-xs text-sage-500" title="Changing the start date moves the expiry by the same number of days.">
+                                  Start date
+                                  <input type="date" value={pkgForm.started} onChange={(e) => changeStartDate(e.target.value)} className="block border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
                                 </label>
                                 <label className="text-xs text-sage-500">
                                   Expires

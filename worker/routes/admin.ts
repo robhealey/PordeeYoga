@@ -15,6 +15,7 @@ import {
   activateMemberPackage,
   computeExpiry,
   createPendingMemberPackage,
+  endOfLocalDayIso,
   getMemberPackage,
   getPackage,
   remainingCredits,
@@ -457,7 +458,9 @@ admin.post("/bookings/:id/cancel", async (c) => {
 
 admin.get("/instructors", async (c) => {
   const { results } = await c.env.DB.prepare(
-    `SELECT i.*, u.display_name AS user_name, u.line_user_id IS NOT NULL AS has_line
+    `SELECT i.*, u.display_name AS user_name, u.line_user_id IS NOT NULL AS has_line,
+            (SELECT COUNT(*) FROM class_sessions cs
+              WHERE cs.instructor_id = i.id AND cs.status != 'cancelled_by_studio' AND cs.start_time > datetime('now')) AS upcoming_count
      FROM instructors i LEFT JOIN users u ON u.id = i.user_id ORDER BY i.name ASC`
   ).all();
   return c.json({ instructors: results });
@@ -484,6 +487,17 @@ admin.patch("/instructors/:id", async (c) => {
     .first();
   if (!row) return c.json({ error: "Not found" }, 404);
   return c.json({ instructor: row });
+});
+
+/** Removes an instructor. Their classes (past and upcoming) stay, but are left with no instructor. */
+admin.delete("/instructors/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const [, del] = await c.env.DB.batch([
+    c.env.DB.prepare("UPDATE class_sessions SET instructor_id = NULL WHERE instructor_id = ?").bind(id),
+    c.env.DB.prepare("DELETE FROM instructors WHERE id = ?").bind(id),
+  ]);
+  if (!del.meta.changes) return c.json({ error: "Not found" }, 404);
+  return c.json({ ok: true });
 });
 
 admin.post("/instructors", async (c) => {
@@ -853,12 +867,33 @@ admin.post("/member-packages", async (c) => {
   return c.json({ memberPackage: fresh }, 201);
 });
 
-/** Admin adjusts a member's package: total/used classes, expiry, status. `creditsTotal: null` = unlimited. */
+/** Admin adjusts a member's package: total/used classes, expiry, status, purchase and start dates.
+ * `creditsTotal: null` = unlimited. `purchasedAt`/`activatedAt` are studio-local YYYY-MM-DD dates. */
 admin.patch("/member-packages/:id", async (c) => {
   const id = Number(c.req.param("id"));
-  const body = await c.req.json<{ creditsTotal?: number | null; creditsUsed?: number; expiresAt?: string | null; status?: string }>();
+  const body = await c.req.json<{
+    creditsTotal?: number | null;
+    creditsUsed?: number;
+    expiresAt?: string | null;
+    status?: string;
+    purchasedAt?: string;
+    activatedAt?: string;
+  }>();
   const sets: string[] = [];
   const values: unknown[] = [];
+  // A date-only value is stored as midday studio time so it never shifts a day in any timezone.
+  const middayIso = (date: string) => new Date(new Date(endOfLocalDayIso(date, c.env.TIMEZONE)).getTime() - 12 * 3_600_000 + 1000).toISOString();
+  const isDate = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(new Date(v).getTime());
+  if ("purchasedAt" in body) {
+    if (!isDate(body.purchasedAt)) return c.json({ error: "Purchased date must be a YYYY-MM-DD date" }, 400);
+    sets.push("purchased_at = ?");
+    values.push(middayIso(body.purchasedAt));
+  }
+  if ("activatedAt" in body) {
+    if (!isDate(body.activatedAt)) return c.json({ error: "Start date must be a YYYY-MM-DD date" }, 400);
+    sets.push("activated_at = ?");
+    values.push(middayIso(body.activatedAt));
+  }
   if ("creditsTotal" in body) {
     if (body.creditsTotal !== null && (!Number.isInteger(body.creditsTotal) || body.creditsTotal! < 0)) {
       return c.json({ error: "creditsTotal must be a whole number, or empty for unlimited" }, 400);
