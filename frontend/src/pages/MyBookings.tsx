@@ -48,7 +48,20 @@ export function MyBookings() {
   useEffect(load, [user]);
 
   async function cancel(id: number) {
-    await api.cancelBooking(id);
+    try {
+      const { penalty, windowMinutes } = await api.cancelPreview(id);
+      const hours = String(Math.round((windowMinutes / 60) * 10) / 10);
+      const message =
+        penalty === "credit"
+          ? t("myBookings.confirmLateCancelCredit", { hours })
+          : penalty === "day"
+            ? t("myBookings.confirmLateCancelDay", { hours })
+            : t("myBookings.confirmCancel");
+      if (!window.confirm(message)) return;
+      await api.cancelBooking(id);
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e));
+    }
     load();
   }
 

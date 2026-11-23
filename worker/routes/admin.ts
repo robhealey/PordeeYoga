@@ -1,7 +1,15 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../types.ts";
 import { attachUser, requireAdmin } from "../middleware/auth.ts";
-import { studioCancel, markAttended, markNoShow, cancelBooking, recomputeSessionStatus, adminCreateBooking } from "../lib/bookings.ts";
+import {
+  studioCancel,
+  markAttended,
+  markNoShow,
+  cancelBooking,
+  recomputeSessionStatus,
+  adminCreateBooking,
+  adminRemoveBooking,
+} from "../lib/bookings.ts";
 import {
   addHoliday,
   dateOnlyInTz,
@@ -13,6 +21,7 @@ import {
 import { getAllSettings, setSetting, type SettingKey } from "../lib/settings.ts";
 import {
   activateMemberPackage,
+  assignPackageNumber,
   computeExpiry,
   createPendingMemberPackage,
   endOfLocalDayIso,
@@ -20,6 +29,7 @@ import {
   getPackage,
   remainingCredits,
   setActivationDeadline,
+  validityExpiry,
 } from "../lib/packages.ts";
 import {
   activateAndMaybeCombine,
@@ -34,7 +44,10 @@ import {
 } from "../lib/coupons.ts";
 import { listWaitlistForSession } from "../lib/waitlist.ts";
 import { getLineMessageQuota, pushLineMessage } from "../lib/line.ts";
+import { listUpcomingExpiryReminders } from "../lib/expiryReminders.ts";
 import { formatDateForMessage } from "../lib/dateFormat.ts";
+import { isMembersOnly, purchaseEligibility } from "../lib/packageEligibility.ts";
+import type { PackageRow } from "../lib/packages.ts";
 import { CLASS_LEVELS, type ClassLevel } from "../lib/db.ts";
 
 const admin = new Hono<AppEnv>();
@@ -46,6 +59,21 @@ admin.use("*", attachUser, requireAdmin);
 /** LINE messages used / allowed this month, for the counter in the admin header. */
 admin.get("/line-quota", async (c) => {
   return c.json({ quota: await getLineMessageQuota(c.env) });
+});
+
+/** Package expiry reminders: the most recent ones sent, and those due over the next two weeks. */
+admin.get("/expiry-reminders", async (c) => {
+  const { results: sent } = await c.env.DB.prepare(
+    `SELECT r.id, r.member_package_id, r.kind, r.expiry_date, r.sent_at,
+            u.display_name AS user_name, p.name AS package_name
+     FROM package_expiry_reminders r
+     JOIN member_packages mp ON mp.id = r.member_package_id
+     JOIN users u ON u.id = mp.user_id
+     JOIN packages p ON p.id = mp.package_id
+     ORDER BY r.sent_at DESC, r.id DESC
+     LIMIT 200`
+  ).all();
+  return c.json({ sent, upcoming: await listUpcomingExpiryReminders(c.env, 14) });
 });
 
 // -- Class types (section 3) ---------------------------------------------------
@@ -337,6 +365,9 @@ admin.post("/class-sessions", async (c) => {
     return c.json({ error: "classTypeId, startTime, endTime are required" }, 400);
   }
   if (body.level != null && !CLASS_LEVELS.includes(body.level)) return c.json({ error: "Invalid level" }, 400);
+  if (body.minCapacityOverride != null && !isPositiveInt(body.minCapacityOverride)) {
+    return c.json({ error: "Minimum members must be a whole number of at least 1" }, 400);
+  }
   const row = await c.env.DB.prepare(
     `INSERT INTO class_sessions (class_type_id, instructor_id, start_time, end_time, capacity_override, min_capacity_override, level)
      VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`
@@ -358,6 +389,7 @@ admin.patch("/class-sessions/:id", async (c) => {
   const id = Number(c.req.param("id"));
   const body = await c.req.json<Record<string, unknown>>();
   const fieldMap: Record<string, string> = {
+    classTypeId: "class_type_id",
     instructorId: "instructor_id",
     startTime: "start_time",
     endTime: "end_time",
@@ -368,6 +400,10 @@ admin.patch("/class-sessions/:id", async (c) => {
   if (body.level != null && !CLASS_LEVELS.includes(body.level as ClassLevel)) return c.json({ error: "Invalid level" }, 400);
   if (body.minCapacityOverride != null && !isPositiveInt(body.minCapacityOverride)) {
     return c.json({ error: "Minimum members must be a whole number of at least 1" }, 400);
+  }
+  if ("classTypeId" in body) {
+    const exists = await c.env.DB.prepare("SELECT id FROM class_types WHERE id = ?").bind(Number(body.classTypeId)).first();
+    if (!exists) return c.json({ error: "Unknown class type" }, 400);
   }
   const sets: string[] = [];
   const values: unknown[] = [];
@@ -383,7 +419,9 @@ admin.patch("/class-sessions/:id", async (c) => {
     .bind(...values)
     .first();
   if (!row) return c.json({ error: "Not found" }, 404);
-  await recomputeSessionStatus(c.env, id);
+  await recomputeSessionStatus(c.env, id, {
+    allowDowngrade: "minCapacityOverride" in body || "capacityOverride" in body || "classTypeId" in body,
+  });
   return c.json({ session: row });
 });
 
@@ -424,6 +462,48 @@ admin.get("/class-sessions/:id/bookings", async (c) => {
   return c.json({ bookings: results });
 });
 
+/** Daily summary: every class on one studio-local day, each with its full roster. */
+admin.get("/day-summary", async (c) => {
+  const date = c.req.query("date") ?? "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return c.json({ error: "date must be YYYY-MM-DD" }, 400);
+  // Widen the UTC window by a day each side, then keep only sessions on `date` in the studio timezone.
+  const dayMs = new Date(`${date}T00:00:00Z`).getTime();
+  const windowStart = new Date(dayMs - 24 * 60 * 60 * 1000).toISOString();
+  const windowEnd = new Date(dayMs + 48 * 60 * 60 * 1000).toISOString();
+  const { results: sessionRows } = await c.env.DB.prepare(
+    `SELECT cs.id, cs.start_time, cs.end_time, cs.status, cs.cancellation_reason,
+            COALESCE(cs.level, ct.level) AS level, ct.name AS class_name,
+            COALESCE(cs.capacity_override, ct.capacity) AS capacity, i.name AS instructor_name
+     FROM class_sessions cs
+     JOIN class_types ct ON ct.id = cs.class_type_id
+     LEFT JOIN instructors i ON i.id = cs.instructor_id
+     WHERE cs.start_time BETWEEN ? AND ?
+     ORDER BY cs.start_time ASC`
+  )
+    .bind(windowStart, windowEnd)
+    .all<{ id: number; start_time: string }>();
+  const sessions = sessionRows.filter((s) => dateOnlyInTz(s.start_time, c.env.TIMEZONE) === date);
+  if (sessions.length === 0) return c.json({ date, sessions: [] });
+
+  const ids = sessions.map((s) => s.id);
+  const { results: bookingRows } = await c.env.DB.prepare(
+    `SELECT b.id, b.class_session_id, b.status, b.created_at, b.added_retroactively,
+            u.display_name AS user_name, u.phone, p.name AS package_name, ab.display_name AS added_by_name
+     FROM bookings b JOIN users u ON u.id = b.user_id
+     LEFT JOIN users ab ON ab.id = b.added_by_user_id
+     LEFT JOIN member_packages mp ON mp.id = b.member_package_id
+     LEFT JOIN packages p ON p.id = mp.package_id
+     WHERE b.class_session_id IN (${ids.map(() => "?").join(",")})
+     ORDER BY u.display_name COLLATE NOCASE ASC`
+  )
+    .bind(...ids)
+    .all<{ class_session_id: number }>();
+  return c.json({
+    date,
+    sessions: sessions.map((s) => ({ ...s, bookings: bookingRows.filter((b) => b.class_session_id === s.id) })),
+  });
+});
+
 admin.get("/class-sessions/:id/waitlist", async (c) => {
   const id = Number(c.req.param("id"));
   const entries = await listWaitlistForSession(c.env, id);
@@ -444,6 +524,14 @@ admin.post("/bookings/:id/attended", async (c) => {
   const result = await markAttended(c.env, id);
   if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 404);
   return c.json(result.data ?? { ok: true });
+});
+
+/** Deletes a booking entered by mistake and refunds what it cost the member. */
+admin.delete("/bookings/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const result = await adminRemoveBooking(c.env, id);
+  if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 404 | 409);
+  return c.json(result.data);
 });
 
 admin.post("/bookings/:id/cancel", async (c) => {
@@ -511,30 +599,76 @@ admin.post("/instructors", async (c) => {
 
 // -- Members (section 2) -----------------------------------------------------------
 
+/** Admin-editable member profile fields (request key -> users column). */
+const MEMBER_PROFILE_FIELDS: Record<string, string> = {
+  nickname: "nickname",
+  firstName: "first_name",
+  lastName: "last_name",
+  phone: "phone",
+  emergencyContactName: "emergency_contact_name",
+  emergencyContactPhone: "emergency_contact_phone",
+  birthMonth: "birth_month",
+  birthYear: "birth_year",
+  notes: "notes",
+};
+
+/** Trims text fields to null-when-empty and checks the birth month/year. */
+function cleanMemberProfile(body: Record<string, unknown>): { ok: true; values: Record<string, unknown> } | { ok: false; error: string } {
+  const values: Record<string, unknown> = {};
+  for (const key of Object.keys(MEMBER_PROFILE_FIELDS)) {
+    if (!(key in body)) continue;
+    const v = body[key];
+    if (key === "birthMonth" || key === "birthYear") {
+      if (v == null || v === "") {
+        values[key] = null;
+        continue;
+      }
+      const n = Number(v);
+      const thisYear = new Date().getUTCFullYear();
+      if (key === "birthMonth" && !(Number.isInteger(n) && n >= 1 && n <= 12)) return { ok: false, error: "Birth month must be 1–12" };
+      if (key === "birthYear" && !(Number.isInteger(n) && n >= 1900 && n <= thisYear)) return { ok: false, error: `Birth year must be between 1900 and ${thisYear}` };
+      values[key] = n;
+    } else {
+      if (v != null && typeof v !== "string") return { ok: false, error: `${key} must be text` };
+      values[key] = typeof v === "string" && v.trim() ? v.trim().slice(0, 500) : null;
+    }
+  }
+  return { ok: true, values };
+}
+
+const MEMBER_LIST_COLUMNS = "id, line_user_id, display_name, nickname, first_name, last_name, phone, role, created_at";
+
 admin.get("/members", async (c) => {
   const search = c.req.query("search");
+  const like = `%${search}%`;
   const query = search
     ? c.env.DB.prepare(
-        `SELECT id, line_user_id, display_name, phone, date_of_birth, role, created_at FROM users
-         WHERE display_name LIKE ? OR phone LIKE ? ORDER BY display_name ASC LIMIT 100`
-      ).bind(`%${search}%`, `%${search}%`)
-    : c.env.DB.prepare(
-        "SELECT id, line_user_id, display_name, phone, date_of_birth, role, created_at FROM users ORDER BY created_at DESC LIMIT 100"
-      );
+        `SELECT ${MEMBER_LIST_COLUMNS} FROM users
+         WHERE display_name LIKE ?1 OR phone LIKE ?1 OR nickname LIKE ?1 OR first_name LIKE ?1 OR last_name LIKE ?1
+            OR (first_name || ' ' || last_name) LIKE ?1
+         ORDER BY display_name ASC LIMIT 100`
+      ).bind(like)
+    : c.env.DB.prepare(`SELECT ${MEMBER_LIST_COLUMNS} FROM users ORDER BY created_at DESC LIMIT 100`);
   const { results } = await query.all();
   return c.json({ members: results });
 });
 
 admin.post("/members", async (c) => {
-  const body = await c.req.json<{ displayName: string; phone?: string; dateOfBirth?: string; notes?: string }>();
-  if (!body.displayName) return c.json({ error: "displayName is required" }, 400);
+  const body = await c.req.json<Record<string, unknown>>();
+  if (typeof body.displayName !== "string" || !body.displayName.trim()) return c.json({ error: "displayName is required" }, 400);
+  const profile = cleanMemberProfile(body);
+  if (!profile.ok) return c.json({ error: profile.error }, 400);
+  const keys = Object.keys(profile.values);
   const row = await c.env.DB.prepare(
-    "INSERT INTO users (display_name, phone, date_of_birth, notes, role) VALUES (?, ?, ?, ?, 'customer') RETURNING *"
+    `INSERT INTO users (display_name, role${keys.map((k) => `, ${MEMBER_PROFILE_FIELDS[k]}`).join("")})
+     VALUES (?, 'customer'${keys.map(() => ", ?").join("")}) RETURNING *`
   )
-    .bind(body.displayName, body.phone ?? null, body.dateOfBirth ?? null, body.notes ?? null)
+    .bind(body.displayName.trim(), ...keys.map((k) => profile.values[k]))
     .first();
   return c.json({ member: row }, 201);
 });
+
+const MERGE_FILL_COLUMNS = Object.values(MEMBER_PROFILE_FIELDS).filter((col) => col !== "notes");
 
 /** Merges a walk-in member (created by an admin, no LINE login) into the real account of the same
  * person who has since signed in with LINE. Everything the walk-in owns (packages, bookings,
@@ -545,7 +679,7 @@ admin.post("/members/merge", async (c) => {
   const targetId = Number(body.targetId);
   if (!sourceId || !targetId || sourceId === targetId) return c.json({ error: "Pick two different members" }, 400);
 
-  type U = { id: number; line_user_id: string | null; display_name: string; phone: string | null; date_of_birth: string | null; notes: string | null; role: string };
+  type U = { id: number; line_user_id: string | null; display_name: string; notes: string | null; role: string } & Record<string, unknown>;
   const [source, target] = await Promise.all([
     c.env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(sourceId).first<U>(),
     c.env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(targetId).first<U>(),
@@ -567,9 +701,10 @@ admin.post("/members/merge", async (c) => {
     db.prepare("UPDATE waitlist_entries SET user_id = ? WHERE user_id = ?").bind(targetId, sourceId),
     db.prepare("UPDATE expiry_extensions SET admin_user_id = ? WHERE admin_user_id = ?").bind(targetId, sourceId),
     db.prepare("UPDATE instructors SET user_id = ? WHERE user_id = ?").bind(targetId, sourceId),
+    // Profile fields: keep the LINE account's own values, fill any gaps from the walk-in.
     db.prepare(
-      "UPDATE users SET phone = COALESCE(phone, ?), date_of_birth = COALESCE(date_of_birth, ?), notes = ? WHERE id = ?"
-    ).bind(source.phone, source.date_of_birth, notes, targetId),
+      `UPDATE users SET ${MERGE_FILL_COLUMNS.map((col) => `${col} = COALESCE(${col}, ?)`).join(", ")}, notes = ? WHERE id = ?`
+    ).bind(...MERGE_FILL_COLUMNS.map((col) => source[col] ?? null), notes, targetId),
     // Any rows left pointing at the walk-in (e.g. a duplicate booking for the same class) cascade away here.
     db.prepare("DELETE FROM users WHERE id = ?").bind(sourceId),
   ]);
@@ -621,9 +756,21 @@ admin.get("/members/:id", async (c) => {
     .bind(id)
     .first<{ total_bookings: number; bookings_last_30_days: number }>();
 
+  const { results: catalog } = await c.env.DB.prepare(
+    "SELECT * FROM packages WHERE deleted_at IS NULL AND requires_package_ids IS NOT NULL ORDER BY sort_order"
+  ).all<PackageRow>();
+  const packageEligibility = await Promise.all(
+    catalog.filter(isMembersOnly).map(async (pkg) => ({
+      packageId: pkg.id,
+      packageName: pkg.name,
+      ...(await purchaseEligibility(c.env, pkg, id)),
+    }))
+  );
+
   return c.json({
     member,
     memberPackages,
+    packageEligibility,
     bookingHistory,
     birthdayCoupons,
     renewalHistory,
@@ -632,23 +779,59 @@ admin.get("/members/:id", async (c) => {
   });
 });
 
+/** Admin override of members-only package eligibility: allow (optionally until a date) or block. */
+admin.put("/members/:id/package-eligibility/:packageId", async (c) => {
+  const userId = Number(c.req.param("id"));
+  const packageId = Number(c.req.param("packageId"));
+  const body = await c.req.json<{ allowed?: boolean; eligibleUntil?: string | null }>();
+  if (typeof body.allowed !== "boolean") return c.json({ error: "allowed (true/false) is required" }, 400);
+  const until = body.allowed ? body.eligibleUntil || null : null;
+  if (until && !/^\d{4}-\d{2}-\d{2}$/.test(until)) return c.json({ error: "eligibleUntil must be YYYY-MM-DD" }, 400);
+  const exists = await c.env.DB.prepare(
+    "SELECT (SELECT 1 FROM users WHERE id = ?) AS u, (SELECT 1 FROM packages WHERE id = ?) AS p"
+  )
+    .bind(userId, packageId)
+    .first<{ u: number | null; p: number | null }>();
+  if (!exists?.u || !exists?.p) return c.json({ error: "Not found" }, 404);
+  await c.env.DB.prepare(
+    `INSERT INTO package_eligibility_overrides (user_id, package_id, allowed, eligible_until, admin_user_id)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (user_id, package_id) DO UPDATE SET
+       allowed = excluded.allowed, eligible_until = excluded.eligible_until,
+       admin_user_id = excluded.admin_user_id, created_at = datetime('now')`
+  )
+    .bind(userId, packageId, body.allowed ? 1 : 0, until, c.get("user")?.id ?? null)
+    .run();
+  return c.json({ ok: true });
+});
+
+/** Back to the automatic rule (holds a qualifying package that hasn't expired yet). */
+admin.delete("/members/:id/package-eligibility/:packageId", async (c) => {
+  await c.env.DB.prepare("DELETE FROM package_eligibility_overrides WHERE user_id = ? AND package_id = ?")
+    .bind(Number(c.req.param("id")), Number(c.req.param("packageId")))
+    .run();
+  return c.json({ ok: true });
+});
+
 admin.patch("/members/:id", async (c) => {
   const id = Number(c.req.param("id"));
   const body = await c.req.json<Record<string, unknown>>();
-  const fieldMap: Record<string, string> = {
-    displayName: "display_name",
-    phone: "phone",
-    dateOfBirth: "date_of_birth",
-    notes: "notes",
-    role: "role",
-  };
+  const profile = cleanMemberProfile(body);
+  if (!profile.ok) return c.json({ error: profile.error }, 400);
   const sets: string[] = [];
   const values: unknown[] = [];
-  for (const [key, column] of Object.entries(fieldMap)) {
-    if (key in body) {
-      sets.push(`${column} = ?`);
-      values.push(body[key]);
-    }
+  for (const [key, value] of Object.entries(profile.values)) {
+    sets.push(`${MEMBER_PROFILE_FIELDS[key]} = ?`);
+    values.push(value);
+  }
+  if ("displayName" in body) {
+    if (typeof body.displayName !== "string" || !body.displayName.trim()) return c.json({ error: "Name is required" }, 400);
+    sets.push("display_name = ?");
+    values.push(body.displayName.trim());
+  }
+  if ("role" in body) {
+    sets.push("role = ?");
+    values.push(body.role);
   }
   if (sets.length === 0) return c.json({ error: "No fields to update" }, 400);
   values.push(id);
@@ -708,16 +891,26 @@ function parseSaleEndsAt(v: unknown): { ok: true; value: string | null } | { ok:
   return Number.isNaN(d.getTime()) ? { ok: false } : { ok: true, value: d.toISOString() };
 }
 
+/** Packages whose holders may buy a members-only package; empty/null = open to everyone. */
+function parseRequiresPackageIds(v: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (v == null) return { ok: true, value: null };
+  if (!Array.isArray(v) || !v.every((n) => Number.isInteger(n) && n > 0)) return { ok: false };
+  return { ok: true, value: v.length ? JSON.stringify([...new Set(v)]) : null };
+}
+
 admin.post("/packages", async (c) => {
   const body = await c.req.json<Record<string, unknown>>();
   if (!body.name || body.priceCents == null) return c.json({ error: "name and priceCents are required" }, 400);
   const saleEndsAt = parseSaleEndsAt(body.saleEndsAt);
   if (!saleEndsAt.ok) return c.json({ error: "saleEndsAt must be YYYY-MM-DDTHH:mm (Thailand time)" }, 400);
+  const requires = parseRequiresPackageIds(body.requiresPackageIds);
+  if (!requires.ok) return c.json({ error: "requiresPackageIds must be a list of package ids" }, 400);
   const row = await c.env.DB.prepare(
     `INSERT INTO packages
        (name, price_cents, currency, credits, validity_value, validity_unit, eligible_class_type_ids,
-        eligible_days, max_bookings_per_day, renewable, shared, one_time_per_person, active, sort_order, sale_ends_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
+        eligible_days, max_bookings_per_day, renewable, shared, one_time_per_person, active, sort_order, sale_ends_at,
+        requires_package_ids)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
   )
     .bind(
       body.name,
@@ -734,7 +927,8 @@ admin.post("/packages", async (c) => {
       body.oneTimePerPerson ? 1 : 0,
       body.active === false ? 0 : 1,
       body.sortOrder ?? 0,
-      saleEndsAt.value
+      saleEndsAt.value,
+      requires.value
     )
     .first();
   return c.json({ package: row }, 201);
@@ -778,6 +972,12 @@ admin.patch("/packages/:id", async (c) => {
     if (!saleEndsAt.ok) return c.json({ error: "saleEndsAt must be YYYY-MM-DDTHH:mm (Thailand time)" }, 400);
     sets.push("sale_ends_at = ?");
     values.push(saleEndsAt.value);
+  }
+  if ("requiresPackageIds" in body) {
+    const requires = parseRequiresPackageIds(body.requiresPackageIds);
+    if (!requires.ok) return c.json({ error: "requiresPackageIds must be a list of package ids" }, 400);
+    sets.push("requires_package_ids = ?");
+    values.push(requires.value);
   }
   if (sets.length === 0) return c.json({ error: "No fields to update" }, 400);
   values.push(id);
@@ -827,6 +1027,11 @@ admin.get("/member-packages", async (c) => {
   return c.json({ memberPackages: results });
 });
 
+/** A date-only value is stored as midday studio time so it never shifts a day in any timezone. */
+function middayInTz(date: string, timeZone: string): string {
+  return new Date(new Date(endOfLocalDayIso(date, timeZone)).getTime() - 12 * 3_600_000 + 1000).toISOString();
+}
+
 /** Admin manually grants a package to a member (walk-in / cash / comp), marked paid immediately. */
 admin.post("/member-packages", async (c) => {
   const body = await c.req.json<{
@@ -836,7 +1041,11 @@ admin.post("/member-packages", async (c) => {
     note?: string;
     paidAt?: string;
     activationDeadline?: string;
+    startDate?: string | null; // YYYY-MM-DD; null = not started until their first booking; omitted = today
   }>();
+  if (body.startDate && !/^\d{4}-\d{2}-\d{2}$/.test(body.startDate)) {
+    return c.json({ error: "startDate must be a YYYY-MM-DD date" }, 400);
+  }
   if (!Number.isInteger(body.userId) || !Number.isInteger(body.packageId)) {
     return c.json({ error: "userId and packageId are required" }, 400);
   }
@@ -861,7 +1070,20 @@ admin.post("/member-packages", async (c) => {
     )
       .bind(mp.id, pkg.price_cents, pkg.currency, paidAt)
       .run();
+    // Purchased = the day they paid, independent of when the package starts. Set before activating,
+    // since activation assigns the package number from the purchase year.
+    await c.env.DB.prepare("UPDATE member_packages SET purchased_at = ? WHERE id = ?")
+      .bind(middayInTz(paidAt, c.env.TIMEZONE), mp.id)
+      .run();
     await activateMemberPackage(c.env, mp.id);
+    // An activation deadline already governs the start; otherwise honour the chosen start date.
+    if (!body.activationDeadline && "startDate" in body) {
+      const startedAt = body.startDate ? middayInTz(body.startDate, c.env.TIMEZONE) : null;
+      const current = await getMemberPackage(c.env, mp.id);
+      await c.env.DB.prepare("UPDATE member_packages SET activated_at = ?, expires_at = ? WHERE id = ?")
+        .bind(startedAt, startedAt ? validityExpiry(pkg, startedAt, c.env.TIMEZONE, current?.extension_days ?? 0) : null, mp.id)
+        .run();
+    }
   }
   const fresh = await getMemberPackage(c.env, mp.id);
   return c.json({ memberPackage: fresh }, 201);
@@ -877,22 +1099,22 @@ admin.patch("/member-packages/:id", async (c) => {
     expiresAt?: string | null;
     status?: string;
     purchasedAt?: string;
-    activatedAt?: string;
+    activatedAt?: string | null; // null = not started yet; the clock starts at their first booking
   }>();
   const sets: string[] = [];
   const values: unknown[] = [];
-  // A date-only value is stored as midday studio time so it never shifts a day in any timezone.
-  const middayIso = (date: string) => new Date(new Date(endOfLocalDayIso(date, c.env.TIMEZONE)).getTime() - 12 * 3_600_000 + 1000).toISOString();
+  const middayIso = (date: string) => middayInTz(date, c.env.TIMEZONE);
   const isDate = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(new Date(v).getTime());
   if ("purchasedAt" in body) {
+    if (!body.purchasedAt) return c.json({ error: "Purchased date is required" }, 400);
     if (!isDate(body.purchasedAt)) return c.json({ error: "Purchased date must be a YYYY-MM-DD date" }, 400);
     sets.push("purchased_at = ?");
     values.push(middayIso(body.purchasedAt));
   }
   if ("activatedAt" in body) {
-    if (!isDate(body.activatedAt)) return c.json({ error: "Start date must be a YYYY-MM-DD date" }, 400);
+    if (body.activatedAt !== null && !isDate(body.activatedAt)) return c.json({ error: "Start date must be a YYYY-MM-DD date" }, 400);
     sets.push("activated_at = ?");
-    values.push(middayIso(body.activatedAt));
+    values.push(body.activatedAt === null ? null : middayIso(body.activatedAt));
   }
   if ("creditsTotal" in body) {
     if (body.creditsTotal !== null && (!Number.isInteger(body.creditsTotal) || body.creditsTotal! < 0)) {
@@ -922,6 +1144,11 @@ admin.patch("/member-packages/:id", async (c) => {
     .bind(...values)
     .first();
   if (!row) return c.json({ error: "Not found" }, 404);
+  // An unpaid package that admin forces to active/expired counts as purchased: give it a number.
+  if (body.status === "active" || body.status === "expired") {
+    await assignPackageNumber(c.env, id);
+    return c.json({ memberPackage: await getMemberPackage(c.env, id) });
+  }
   return c.json({ memberPackage: row });
 });
 

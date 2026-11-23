@@ -19,14 +19,24 @@ import { computeExpiry } from "../lib/packages.ts";
 import { getSettingNumber } from "../lib/settings.ts";
 import { listBirthdayCouponsForUser } from "../lib/coupons.ts";
 import { pushToOwners } from "../lib/line.ts";
+import { isMembersOnly, purchaseEligibility } from "../lib/packageEligibility.ts";
 
 const packages = new Hono<AppEnv>();
 
 packages.use("*", attachUser);
 
 packages.get("/", async (c) => {
+  const userId = c.get("user")?.id ?? null;
   const rows = await listActivePackages(c.env);
-  return c.json({ packages: rows });
+  // Members-only packages (e.g. 1 Month (Renewal)) are hidden from anyone not currently eligible.
+  const visible = await Promise.all(
+    rows.map(async (pkg) => {
+      if (!isMembersOnly(pkg)) return { ...pkg, members_only: false, buy_by: null };
+      const e = await purchaseEligibility(c.env, pkg, userId);
+      return e.eligible ? { ...pkg, members_only: true, buy_by: e.deadline } : null;
+    })
+  );
+  return c.json({ packages: visible.filter((p) => p != null) });
 });
 
 packages.get("/mine", requireUser, async (c) => {
@@ -76,6 +86,12 @@ packages.post("/purchase", requireUser, async (c) => {
   const pkg = await getPackage(c.env, body.packageId);
   if (!pkg || pkg.deleted_at) return c.json({ error: "Package not found" }, 404);
   if (!isPurchasable(pkg)) return c.json({ error: "This package is no longer available for purchase" }, 410);
+  if (!(await purchaseEligibility(c.env, pkg, user.id)).eligible) {
+    return c.json(
+      { error: `${pkg.name} is only available to current members, on or before their package's expiry date` },
+      403
+    );
+  }
 
   if (pkg.one_time_per_person) {
     const fullName = body.trialFullName ?? user.display_name;

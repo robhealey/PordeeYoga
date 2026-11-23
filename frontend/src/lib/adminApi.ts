@@ -78,6 +78,27 @@ export interface SessionBookingRow extends BookingAddedInfo {
   credit_refunded: number;
 }
 
+export interface DaySummaryBooking extends BookingAddedInfo {
+  id: number;
+  class_session_id: number;
+  user_name: string;
+  phone: string | null;
+  package_name: string | null;
+}
+
+export interface DaySummarySession {
+  id: number;
+  start_time: string;
+  end_time: string;
+  status: string;
+  cancellation_reason: string | null;
+  level: ClassLevel;
+  class_name: string;
+  capacity: number;
+  instructor_name: string | null;
+  bookings: DaySummaryBooking[];
+}
+
 const BOOKING_STATUS_LABELS: Record<string, string> = {
   confirmed: "Confirmed",
   attended: "Attended",
@@ -115,9 +136,15 @@ export interface AdminPaymentRow {
 export interface MemberRow {
   id: number;
   line_user_id: string | null;
-  display_name: string;
-  phone: string | null;
-  date_of_birth: string | null;
+  display_name: string; // LINE name; refreshed at every login
+  nickname: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  phone: string | null; // contact phone
+  emergency_contact_name?: string | null;
+  emergency_contact_phone?: string | null;
+  birth_month?: number | null; // 1–12
+  birth_year?: number | null;
   notes?: string | null;
   role: string;
   created_at: string;
@@ -126,11 +153,22 @@ export interface MemberRow {
 export interface MemberDetail {
   member: MemberRow;
   memberPackages: MemberPackageRow[];
+  packageEligibility: PackageEligibilityRow[];
   bookingHistory: (BookingAddedInfo & { id: number; class_name: string; start_time: string })[];
   birthdayCoupons: { id: number; status: string; issued_at: string; expires_at: string }[];
   renewalHistory: unknown[];
   expiryExtensions: ExpiryExtensionRow[];
   stats: { totalBookings: number; bookingsLast30Days: number };
+}
+
+/** A member's standing for one members-only package (e.g. 1 Month (Renewal)). */
+export interface PackageEligibilityRow {
+  packageId: number;
+  packageName: string;
+  eligible: boolean;
+  deadline: string | null; // UTC ISO; null = no deadline
+  qualifyingExpiresAt: string | null; // expiry of their latest qualifying package
+  override: { allowed: boolean; eligibleUntil: string | null } | null;
 }
 
 export interface ExpiryExtensionRow {
@@ -161,6 +199,7 @@ export interface PackageCatalogRow {
   active: number;
   sort_order: number;
   sale_ends_at: string | null; // UTC ISO
+  requires_package_ids: string | null; // JSON array; members-only package
 }
 
 export interface MemberPackageRow {
@@ -181,6 +220,14 @@ export interface MemberPackageRow {
   activation_deadline?: string | null;
   studio_cancelled_class_count: number;
   expiry_extension_flagged_at: string | null;
+  package_year?: number | null;
+  package_seq?: number | null;
+}
+
+/** "2026-03" (three digits from 100 up); null until the package has been paid for. */
+export function packageNumber(mp: { package_year?: number | null; package_seq?: number | null }): string | null {
+  if (mp.package_year == null || mp.package_seq == null) return null;
+  return `${mp.package_year}-${String(mp.package_seq).padStart(2, "0")}`;
 }
 
 export interface PendingPaymentRow {
@@ -220,7 +267,34 @@ export interface WaitlistRow {
   created_at: string;
 }
 
+export type ExpiryReminderKind = "3_days" | "last_day";
+
+export interface SentExpiryReminderRow {
+  id: number;
+  member_package_id: number;
+  kind: ExpiryReminderKind;
+  expiry_date: string;
+  /** UTC, "YYYY-MM-DD HH:MM:SS" */
+  sent_at: string;
+  user_name: string;
+  package_name: string;
+}
+
+export interface UpcomingExpiryReminderRow {
+  member_package_id: number;
+  user_id: number;
+  user_name: string;
+  package_name: string;
+  kind: ExpiryReminderKind;
+  expiry_date: string;
+  send_date: string;
+  credits_left: number | null;
+  skip_reason: "no_line" | "no_classes_left" | null;
+}
+
 export const adminApi = {
+  expiryReminders: () =>
+    request<{ sent: SentExpiryReminderRow[]; upcoming: UpcomingExpiryReminderRow[] }>("/expiry-reminders"),
   lineQuota: () => request<{ quota: { limit: number | null; used: number } | null }>("/line-quota"),
   listClassTypes: () => request<{ classTypes: ClassTypeRow[] }>("/class-types"),
   createClassType: (body: {
@@ -254,7 +328,7 @@ export const adminApi = {
     minCapacityOverride?: number | null;
     level?: ClassLevel | null;
   }) => request<{ session: SessionRow }>("/class-sessions", { method: "POST", body: JSON.stringify(body) }),
-  updateSession: (id: number, body: { level?: ClassLevel | null; minCapacityOverride?: number | null }) =>
+  updateSession: (id: number, body: { classTypeId?: number; level?: ClassLevel | null; minCapacityOverride?: number | null }) =>
     request<{ session: SessionRow }>(`/class-sessions/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   resetScheduleData: () =>
     request<{ ok: boolean; deletedBookings: number; deletedSessions: number }>("/reset-schedule-data", {
@@ -269,6 +343,7 @@ export const adminApi = {
   openSessionManually: (id: number) =>
     request<{ session: SessionRow }>(`/class-sessions/${id}/open-manually`, { method: "POST" }),
   sessionBookings: (id: number) => request<{ bookings: SessionBookingRow[] }>(`/class-sessions/${id}/bookings`),
+  daySummary: (date: string) => request<{ date: string; sessions: DaySummarySession[] }>(`/day-summary?date=${date}`),
   sessionWaitlist: (id: number) => request<{ entries: WaitlistRow[] }>(`/class-sessions/${id}/waitlist`),
   parseScheduleImage: (imageBase64: string) =>
     request<{ model?: string; instructors: string[]; sessions: ParsedScheduleSession[] }>("/schedule-import/parse", {
@@ -278,6 +353,8 @@ export const adminApi = {
 
   markNoShow: (bookingId: number) => request<{ creditRefunded: boolean }>(`/bookings/${bookingId}/no-show`, { method: "POST" }),
   markAttended: (bookingId: number) => request<{ ok: true }>(`/bookings/${bookingId}/attended`, { method: "POST" }),
+  removeBooking: (bookingId: number) =>
+    request<{ creditRefunded: boolean; dayRestored: boolean }>(`/bookings/${bookingId}`, { method: "DELETE" }),
   cancelBooking: (bookingId: number) =>
     request<{ status: string; creditRefunded: boolean }>(`/bookings/${bookingId}/cancel`, { method: "POST" }),
 
@@ -287,7 +364,7 @@ export const adminApi = {
   listMembers: (search?: string) =>
     request<{ members: MemberRow[] }>(`/members${search ? `?search=${encodeURIComponent(search)}` : ""}`),
   getMember: (id: number) => request<MemberDetail>(`/members/${id}`),
-  createMember: (body: { displayName: string; phone?: string; dateOfBirth?: string; notes?: string }) =>
+  createMember: (body: { displayName: string; phone?: string; notes?: string }) =>
     request<{ member: MemberRow }>("/members", { method: "POST", body: JSON.stringify(body) }),
   mergeMembers: (sourceId: number, targetId: number) =>
     request<{ ok: boolean; movedBookings: number; movedPackages: number }>("/members/merge", {
@@ -296,6 +373,10 @@ export const adminApi = {
     }),
   updateMember: (id: number, body: Record<string, unknown>) =>
     request<{ member: MemberRow }>(`/members/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  setPackageEligibility: (memberId: number, packageId: number, body: { allowed: boolean; eligibleUntil?: string | null }) =>
+    request<{ ok: true }>(`/members/${memberId}/package-eligibility/${packageId}`, { method: "PUT", body: JSON.stringify(body) }),
+  clearPackageEligibility: (memberId: number, packageId: number) =>
+    request<{ ok: true }>(`/members/${memberId}/package-eligibility/${packageId}`, { method: "DELETE" }),
   issueBirthdayCoupon: (id: number) => request<{ coupon: unknown }>(`/members/${id}/birthday-coupon`, { method: "POST" }),
   addMemberBooking: (
     memberId: number,
@@ -324,7 +405,7 @@ export const adminApi = {
       expiresAt?: string | null;
       status?: string;
       purchasedAt?: string;
-      activatedAt?: string;
+      activatedAt?: string | null;
     }
   ) => request<{ memberPackage: MemberPackageRow }>(`/member-packages/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteMemberPackage: (id: number) =>
@@ -334,10 +415,18 @@ export const adminApi = {
       method: "PATCH",
       body: JSON.stringify({ note }),
     }),
-  grantPackage: (userId: number, packageId: number, markPaid = true, note?: string, paidAt?: string, activationDeadline?: string) =>
+  grantPackage: (
+    userId: number,
+    packageId: number,
+    markPaid = true,
+    note?: string,
+    paidAt?: string,
+    activationDeadline?: string,
+    startDate?: string | null // null = starts at their first booking
+  ) =>
     request<{ memberPackage: MemberPackageRow }>("/member-packages", {
       method: "POST",
-      body: JSON.stringify({ userId, packageId, markPaid, note, paidAt, activationDeadline }),
+      body: JSON.stringify({ userId, packageId, markPaid, note, paidAt, activationDeadline, startDate }),
     }),
   setActivationDeadline: (id: number, activationDeadline: string | null) =>
     request<{ memberPackage: MemberPackageRow }>(`/member-packages/${id}/activation-deadline`, {

@@ -117,3 +117,66 @@ export async function sendPackageExpiryReminders(env: Env, now = new Date()): Pr
   }
   return sent;
 }
+
+export interface UpcomingReminder {
+  member_package_id: number;
+  user_id: number;
+  user_name: string;
+  package_name: string;
+  kind: ReminderKind;
+  expiry_date: string;
+  send_date: string;
+  credits_left: number | null;
+  /** Why the cron will not send it, or null if it will. */
+  skip_reason: "no_line" | "no_classes_left" | null;
+}
+
+/** Admin view: reminders the cron will send over the next `days` days (Thailand dates), mirroring
+ * sendPackageExpiryReminders' rules. Packages it will skip are included with a skip_reason. */
+export async function listUpcomingExpiryReminders(env: Env, days = 14, now = new Date()): Promise<UpcomingReminder[]> {
+  const today = dateOnlyInTz(now.toISOString(), env.TIMEZONE);
+  const { results } = await env.DB.prepare(
+    `SELECT mp.id, mp.user_id, u.display_name AS user_name, u.line_user_id, p.name AS package_name,
+            mp.credits_total, mp.credits_used, mp.expires_at
+     FROM member_packages mp
+     JOIN packages p ON p.id = mp.package_id
+     JOIN users u ON u.id = mp.user_id
+     WHERE mp.status = 'active' AND mp.expires_at IS NOT NULL AND mp.expires_at > ? AND mp.expires_at < ?
+     ORDER BY mp.expires_at ASC, mp.id ASC`
+  )
+    .bind(now.toISOString(), new Date(now.getTime() + (days + 5) * 86_400_000).toISOString())
+    .all<ExpiringPackage & { user_name: string; line_user_id: string | null }>();
+  if (results.length === 0) return [];
+
+  const sentRows = await env.DB.prepare(
+    `SELECT member_package_id, kind, expiry_date FROM package_expiry_reminders
+     WHERE member_package_id IN (${results.map(() => "?").join(",")})`
+  )
+    .bind(...results.map((r) => r.id))
+    .all<{ member_package_id: number; kind: ReminderKind; expiry_date: string }>();
+  const sent = new Set(sentRows.results.map((r) => `${r.member_package_id}:${r.kind}:${r.expiry_date}`));
+
+  const lastSendDate = addDays(today, days);
+  const out: UpcomingReminder[] = [];
+  for (const p of results) {
+    const expiryDate = dateOnlyInTz(p.expires_at, env.TIMEZONE);
+    const creditsLeft = p.credits_total == null ? null : Math.max(0, p.credits_total - p.credits_used);
+    for (const [kind, offset] of [["3_days", -3], ["last_day", 0]] as const) {
+      const sendDate = addDays(expiryDate, offset);
+      if (sendDate < today || sendDate > lastSendDate) continue;
+      if (sent.has(`${p.id}:${kind}:${expiryDate}`)) continue;
+      out.push({
+        member_package_id: p.id,
+        user_id: p.user_id,
+        user_name: p.user_name,
+        package_name: p.package_name,
+        kind,
+        expiry_date: expiryDate,
+        send_date: sendDate,
+        credits_left: creditsLeft,
+        skip_reason: !p.line_user_id ? "no_line" : creditsLeft === 0 ? "no_classes_left" : null,
+      });
+    }
+  }
+  return out.sort((a, b) => a.send_date.localeCompare(b.send_date) || a.user_name.localeCompare(b.user_name));
+}

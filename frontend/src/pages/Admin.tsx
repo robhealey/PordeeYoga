@@ -3,6 +3,7 @@ import { PromptModal } from "../components/PromptModal";
 import {
   adminApi,
   adminBookingStatusLabel,
+  packageNumber,
   bookingAddedByText,
   type AdminBookingRow,
   type AdminPaymentRow,
@@ -10,6 +11,7 @@ import {
   type HolidayRow,
   type InstructorRow,
   type MemberDetail,
+  type PackageEligibilityRow,
   type MemberPackageRow,
   type MemberRow,
   type PackageCatalogRow,
@@ -17,7 +19,10 @@ import {
   type PendingPaymentRow,
   type SessionBookingRow,
   type SessionRow,
+  type DaySummarySession,
   type WaitlistRow,
+  type SentExpiryReminderRow,
+  type UpcomingExpiryReminderRow,
 } from "../lib/adminApi";
 import { formatDate, formatDateOnly, formatDateTime } from "../lib/dateFormat";
 import type { ClassLevel } from "../lib/api";
@@ -29,14 +34,23 @@ const LEVEL_OPTIONS: { value: ClassLevel; label: string }[] = [
 ];
 const LEVEL_SHORT: Record<ClassLevel, string> = { basic: "Basic", all_levels: "All", beginner_to_all_levels: "Beg–All" };
 
+/** Bookings an admin can delete when they were entered by mistake (cancelled ones are already settled). */
+const REMOVABLE_BOOKING_STATUSES = ["confirmed", "attended", "no_show"];
+const REMOVE_BOOKING_CONFIRM = (who: string) =>
+  `Remove this booking for ${who}? Use this to fix a booking entered by mistake (e.g. the wrong class or date).\n\n` +
+  "The booking is deleted and the member gets back the class credit (or the day taken off a monthly package for a no-show). " +
+  "This cannot be undone.";
+
 type Tab =
   | "sessions"
+  | "daily-summary"
   | "class-types"
   | "instructors"
   | "members"
   | "packages"
   | "pending-payments"
   | "flags"
+  | "reminders"
   | "holidays"
   | "settings"
   | "bookings"
@@ -44,12 +58,14 @@ type Tab =
 
 const TABS: Tab[] = [
   "sessions",
+  "daily-summary",
   "class-types",
   "instructors",
   "members",
   "packages",
   "pending-payments",
   "flags",
+  "reminders",
   "holidays",
   "settings",
   "bookings",
@@ -96,12 +112,14 @@ export function Admin() {
         ))}
       </div>
       {tab === "sessions" && <SessionsTab />}
+      {tab === "daily-summary" && <DailySummaryTab />}
       {tab === "class-types" && <ClassTypesTab />}
       {tab === "instructors" && <InstructorsTab />}
       {tab === "members" && <MembersTab />}
       {tab === "packages" && <PackageCatalogTab />}
       {tab === "pending-payments" && <PendingPaymentsTab />}
       {tab === "flags" && <ExpiryFlagsTab />}
+      {tab === "reminders" && <ExpiryRemindersTab />}
       {tab === "holidays" && <HolidaysTab />}
       {tab === "settings" && <SettingsTab />}
       {tab === "bookings" && <BookingsTab />}
@@ -389,7 +407,7 @@ function SessionsTab() {
   const [items, setItems] = useState<SessionRow[]>([]);
   const [classTypes, setClassTypes] = useState<ClassTypeRow[]>([]);
   const [instructors, setInstructors] = useState<{ id: number; name: string }[]>([]);
-  const [form, setForm] = useState({ classTypeId: "", instructorId: "", startTime: "", endTime: "", level: "" });
+  const [form, setForm] = useState({ classTypeId: "", instructorId: "", startTime: "", endTime: "", level: "", minMembers: "" });
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [roster, setRoster] = useState<SessionBookingRow[]>([]);
@@ -459,12 +477,26 @@ function SessionsTab() {
         startTime: new Date(form.startTime).toISOString(),
         endTime: new Date(form.endTime).toISOString(),
         level: (form.level as ClassLevel) || null,
+        minCapacityOverride: form.minMembers.trim() === "" ? null : Number(form.minMembers),
       });
-      setForm({ classTypeId: "", instructorId: "", startTime: "", endTime: "", level: "" });
+      setForm({ classTypeId: "", instructorId: "", startTime: "", endTime: "", level: "", minMembers: "" });
       load();
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function setSessionClassType(s: SessionRow, classTypeId: number) {
+    if (classTypeId === s.class_type_id) return;
+    const name = classTypes.find((ct) => ct.id === classTypeId)?.name ?? "this class";
+    if (s.booked_count > 0 && !window.confirm(`${s.booked_count} member(s) are booked. Change this class to ${name}? Their bookings will stay.`)) return;
+    try {
+      await adminApi.updateSession(s.id, { classTypeId });
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+    load();
   }
 
   async function setSessionLevel(id: number, level: string) {
@@ -514,6 +546,17 @@ function SessionsTab() {
 
   async function attended(bookingId: number, sessionId: number) {
     await adminApi.markAttended(bookingId);
+    await refreshRoster(sessionId);
+    load();
+  }
+
+  async function removeBooking(bookingId: number, sessionId: number, name: string) {
+    if (!window.confirm(REMOVE_BOOKING_CONFIRM(name))) return;
+    try {
+      await adminApi.removeBooking(bookingId);
+    } catch (err) {
+      window.alert((err as Error).message);
+    }
     await refreshRoster(sessionId);
     load();
   }
@@ -570,6 +613,16 @@ function SessionsTab() {
             <option key={o.value} value={o.value}>{o.label}</option>
           ))}
         </select>
+        <input
+          type="number"
+          min={1}
+          step={1}
+          value={form.minMembers}
+          onChange={(e) => setForm({ ...form, minMembers: e.target.value })}
+          placeholder={`Min members: ${classTypes.find((ct) => String(ct.id) === form.classTypeId)?.min_confirm_count ?? 2}`}
+          title="Minimum members for this session only. Leave blank to use the class type's default."
+          className="w-40 border border-sage-200 rounded-md px-2 py-1"
+        />
         <button className="bg-sage-500 text-white px-3 py-1 rounded-md">Schedule class</button>
       </form>
 
@@ -634,10 +687,10 @@ function SessionsTab() {
         <table className="w-full text-sm bg-white rounded-lg overflow-hidden border border-sage-200">
           <thead className="bg-sage-100 text-left">
             <tr>
+              <th className="p-2">Start</th>
               <th className="p-2">Class</th>
               <th className="p-2">Level</th>
               <th className="p-2">Instructor</th>
-              <th className="p-2">Start</th>
               <th className="p-2">Booked</th>
               <th className="p-2">Min</th>
               <th className="p-2">Status</th>
@@ -651,7 +704,19 @@ function SessionsTab() {
             {filtered.map((s) => (
               <Fragment key={s.id}>
                 <tr className="border-t border-sage-100 cursor-pointer" onClick={() => void toggleExpand(s.id)}>
-                  <td className="p-2">{s.class_name}</td>
+                  <td className="p-2 whitespace-nowrap">{formatDateTime(s.start_time)}</td>
+                  <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                    <select
+                      value={s.class_type_id}
+                      onChange={(e) => void setSessionClassType(s, Number(e.target.value))}
+                      className="border border-sage-200 rounded-md px-1 py-0.5 max-w-[12rem]"
+                    >
+                      {!classTypes.some((ct) => ct.id === s.class_type_id) && <option value={s.class_type_id}>{s.class_name}</option>}
+                      {classTypes.map((ct) => (
+                        <option key={ct.id} value={ct.id}>{ct.name}</option>
+                      ))}
+                    </select>
+                  </td>
                   <td className="p-2" onClick={(e) => e.stopPropagation()}>
                     <select
                       value={s.level_override ?? ""}
@@ -667,7 +732,6 @@ function SessionsTab() {
                     </select>
                   </td>
                   <td className="p-2">{s.instructor_name ?? "—"}</td>
-                  <td className="p-2">{formatDateTime(s.start_time)}</td>
                   <td className="p-2">{s.booked_count}</td>
                   <td className="p-2" onClick={(e) => e.stopPropagation()}>
                     <input
@@ -710,15 +774,24 @@ function SessionsTab() {
                                 <span className="text-xs text-sage-400"> ({bookingAddedByText(b, formatDateTime)})</span>
                               )}
                             </span>
-                            {(b.status === "confirmed" || b.status === "attended") && (
+                            {REMOVABLE_BOOKING_STATUSES.includes(b.status) && (
                               <span className="space-x-2">
                                 {b.status === "confirmed" && (
                                   <button onClick={() => void attended(b.id, s.id)} className="text-sage-600 hover:underline">
                                     Attended
                                   </button>
                                 )}
-                                <button onClick={() => void noShow(b.id, s.id)} className="text-red-500 hover:underline">
-                                  No-show
+                                {b.status !== "no_show" && (
+                                  <button onClick={() => void noShow(b.id, s.id)} className="text-red-500 hover:underline">
+                                    No-show
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => void removeBooking(b.id, s.id, b.user_name)}
+                                  className="text-sage-500 hover:underline"
+                                  title="Delete this booking (entered by mistake) and refund the credit"
+                                >
+                                  Remove
                                 </button>
                               </span>
                             )}
@@ -761,6 +834,172 @@ function SessionsTab() {
   );
 }
 
+// -- Daily summary -------------------------------------------------------------
+
+const SUMMARY_GROUPS: { key: string; label: string; statuses: string[]; style: string }[] = [
+  { key: "attended", label: "Attended", statuses: ["attended"], style: "bg-sage-100 text-sage-800" },
+  { key: "booked", label: "Booked", statuses: ["confirmed"], style: "bg-white border border-sage-200 text-sage-700" },
+  { key: "no_show", label: "No-show", statuses: ["no_show"], style: "bg-red-50 text-red-600" },
+  {
+    key: "cancelled",
+    label: "Cancelled",
+    statuses: ["cancelled_by_member", "late_cancelled", "cancelled_by_studio"],
+    style: "bg-gray-50 text-gray-400 line-through",
+  },
+];
+
+function shiftDateKey(key: string, days: number): string {
+  return toDateKey(addDays(new Date(`${key}T00:00:00Z`), days));
+}
+
+function DailySummaryTab() {
+  const todayKey = tzDateKey(new Date().toISOString());
+  const [date, setDate] = useState(todayKey);
+  const [sessions, setSessions] = useState<DaySummarySession[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let stale = false;
+    setSessions(null);
+    setError(null);
+    adminApi
+      .daySummary(date)
+      .then((r) => !stale && setSessions(r.sessions))
+      .catch((e) => !stale && setError(String(e)));
+    return () => {
+      stale = true;
+    };
+  }, [date]);
+
+  const running = (sessions ?? []).filter((s) => s.status !== "cancelled_by_studio");
+  const countStatus = (st: string) => running.reduce((n, s) => n + s.bookings.filter((b) => b.status === st).length, 0);
+  const totals = {
+    classes: running.length,
+    attended: countStatus("attended"),
+    booked: countStatus("confirmed"),
+    noShow: countStatus("no_show"),
+  };
+  const dayLabel = new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", { timeZone: "UTC", weekday: "long" });
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2 mb-4 bg-white p-3 rounded-lg border border-sage-200">
+        <button onClick={() => setDate(shiftDateKey(date, -1))} className="px-2.5 py-1 rounded-md bg-sage-100" aria-label="Previous day">
+          ←
+        </button>
+        {/* Native date inputs render in the browser's locale (often mm/dd/yyyy), so show our own
+            dd/mm/yyyy text and keep the real input invisible on top just to open the picker. */}
+        <span className="relative inline-block">
+          <span className="block border border-sage-200 rounded-md px-2 py-1 tabular-nums">{formatDateOnly(date)} 📅</span>
+          <input
+            type="date"
+            value={date}
+            onChange={(e) => e.target.value && setDate(e.target.value)}
+            onClick={(e) => e.currentTarget.showPicker?.()}
+            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+            aria-label="Choose date"
+          />
+        </span>
+        <button onClick={() => setDate(shiftDateKey(date, 1))} className="px-2.5 py-1 rounded-md bg-sage-100" aria-label="Next day">
+          →
+        </button>
+        {date !== todayKey && (
+          <button onClick={() => setDate(todayKey)} className="text-sage-600 underline text-sm">
+            Today
+          </button>
+        )}
+        <span className="font-medium ml-2">
+          {dayLabel} {dayMonthLabel(new Date(`${date}T00:00:00Z`), true)}
+        </span>
+      </div>
+
+      {error && <p className="text-red-600 mb-2">{error}</p>}
+      {sessions === null && !error && <p className="text-sage-400">Loading…</p>}
+
+      {sessions !== null && (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
+            {[
+              { label: "Classes", value: totals.classes },
+              { label: "Attended", value: totals.attended },
+              { label: "Still booked", value: totals.booked },
+              { label: "No-shows", value: totals.noShow },
+            ].map((t) => (
+              <div key={t.label} className="bg-white rounded-lg border border-sage-200 p-3">
+                <p className="text-xs text-sage-500">{t.label}</p>
+                <p className="text-2xl font-semibold">{t.value}</p>
+              </div>
+            ))}
+          </div>
+
+          {sessions.length === 0 && (
+            <p className="p-4 text-center text-sage-400 bg-white rounded-lg border border-sage-200">No classes on this day.</p>
+          )}
+
+          <div className="space-y-3">
+            {sessions.map((s) => {
+              const cancelled = s.status === "cancelled_by_studio";
+              const active = s.bookings.filter((b) => b.status === "confirmed" || b.status === "attended").length;
+              return (
+                <div key={s.id} className={`bg-white rounded-lg border p-3 ${cancelled ? "border-red-200 opacity-70" : "border-sage-200"}`}>
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-2">
+                    <span className="font-semibold whitespace-nowrap">
+                      {formatDayTime(s.start_time)}–{formatDayTime(s.end_time)}
+                    </span>
+                    <span className={`font-medium ${cancelled ? "line-through" : ""}`}>{s.class_name}</span>
+                    <span className="text-sm text-sage-500">
+                      {s.instructor_name ?? "No instructor"} · {LEVEL_SHORT[s.level] ?? s.level}
+                    </span>
+                    <span className="text-sm text-sage-500 ml-auto">
+                      {cancelled ? (
+                        <span className="text-red-500">Cancelled{s.cancellation_reason ? ` — ${s.cancellation_reason}` : ""}</span>
+                      ) : (
+                        `${active} / ${s.capacity} · ${s.status}`
+                      )}
+                    </span>
+                  </div>
+                  {s.bookings.length === 0 ? (
+                    <p className="text-sm text-sage-400">No bookings.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {SUMMARY_GROUPS.map((g) => {
+                        const people = s.bookings.filter((b) => g.statuses.includes(b.status));
+                        if (people.length === 0) return null;
+                        return (
+                          <div key={g.key} className="flex flex-wrap items-center gap-1.5 text-sm">
+                            <span className="w-24 shrink-0 text-xs text-sage-500">
+                              {g.label} ({people.length})
+                            </span>
+                            {people.map((b) => (
+                              <span
+                                key={b.id}
+                                className={`px-2 py-0.5 rounded-full ${g.style}`}
+                                title={[b.phone, b.package_name, adminBookingStatusLabel(b), bookingAddedByText(b, formatDateTime)]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              >
+                                {b.user_name}
+                                {b.added_retroactively ? " *" : ""}
+                              </span>
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {sessions.some((s) => s.bookings.some((b) => b.added_retroactively)) && (
+            <p className="text-xs text-sage-400 mt-2">* added retroactively by an admin. Hover a name for details.</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 // -- Weekly calendar view ----------------------------------------------------------
 
 const STUDIO_TZ = "Asia/Bangkok";
@@ -794,6 +1033,25 @@ function addDays(d: Date, n: number): Date {
 
 function toDateKey(d: Date): string {
   return d.toISOString().slice(0, 10);
+}
+
+/** "18:00" in studio time. */
+function formatClockTime(iso: string) {
+  return new Date(iso).toLocaleTimeString("en-GB", { timeZone: STUDIO_TZ, hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+const BOOKING_STATUS_BADGE: Record<string, { label: string; style: string }> = {
+  confirmed: { label: "Booked", style: "bg-sky-50 text-sky-700 border-sky-200" },
+  attended: { label: "Attended", style: "bg-sage-100 text-sage-800 border-sage-200" },
+  no_show: { label: "No-show", style: "bg-red-50 text-red-700 border-red-200" },
+  late_cancelled: { label: "Late cancelled", style: "bg-amber-50 text-amber-800 border-amber-200" },
+  cancelled_by_member: { label: "Cancelled by member", style: "bg-gray-50 text-gray-500 border-gray-200" },
+  cancelled_by_studio: { label: "Cancelled by studio", style: "bg-gray-50 text-gray-500 border-gray-200" },
+};
+
+function BookingStatusBadge({ status }: { status: string }) {
+  const badge = BOOKING_STATUS_BADGE[status] ?? { label: status, style: "bg-gray-50 text-gray-600 border-gray-200" };
+  return <span className={`inline-block whitespace-nowrap px-2 py-0.5 rounded-full border text-xs font-medium ${badge.style}`}>{badge.label}</span>;
 }
 
 function formatDayTime(iso: string) {
@@ -1194,6 +1452,69 @@ function ScheduleImportPanel({
 
 // -- Members -----------------------------------------------------------------------
 
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+const EMPTY_MEMBER_FORM = {
+  displayName: "",
+  nickname: "",
+  firstName: "",
+  lastName: "",
+  phone: "",
+  emergencyContactName: "",
+  emergencyContactPhone: "",
+  birthMonth: "",
+  birthYear: "",
+  notes: "",
+};
+
+function memberToForm(m: MemberRow): typeof EMPTY_MEMBER_FORM {
+  return {
+    displayName: m.display_name,
+    nickname: m.nickname ?? "",
+    firstName: m.first_name ?? "",
+    lastName: m.last_name ?? "",
+    phone: m.phone ?? "",
+    emergencyContactName: m.emergency_contact_name ?? "",
+    emergencyContactPhone: m.emergency_contact_phone ?? "",
+    birthMonth: m.birth_month ? String(m.birth_month) : "",
+    birthYear: m.birth_year ? String(m.birth_year) : "",
+    notes: m.notes ?? "",
+  };
+}
+
+/** "Nok · Siriporn Chaiyo" — nickname and full name, whichever are on file. */
+function memberRealName(m: MemberRow): string {
+  const full = [m.first_name, m.last_name].filter(Boolean).join(" ");
+  return [m.nickname, full].filter(Boolean).join(" · ");
+}
+
+function MemberProfile({ member: m }: { member: MemberRow }) {
+  const birth = m.birth_month
+    ? `${MONTH_NAMES[m.birth_month - 1]}${m.birth_year ? ` ${m.birth_year}` : ""}`
+    : m.birth_year
+      ? String(m.birth_year)
+      : null;
+  const emergency = [m.emergency_contact_name, m.emergency_contact_phone].filter(Boolean).join(" · ");
+  const rows: [string, string | null][] = [
+    ["Nickname", m.nickname],
+    ["First name", m.first_name],
+    ["Last name", m.last_name],
+    ["Contact phone", m.phone],
+    ["Emergency contact", emergency || null],
+    ["Born", birth],
+  ];
+  return (
+    <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 text-sm mt-1">
+      {rows.map(([label, value]) => (
+        <Fragment key={label}>
+          <dt className="text-sage-400">{label}</dt>
+          <dd className={value ? "text-sage-700" : "text-sage-300"}>{value ?? "—"}</dd>
+        </Fragment>
+      ))}
+    </dl>
+  );
+}
+
 function MembersTab() {
   const [items, setItems] = useState<MemberRow[]>([]);
   const [search, setSearch] = useState("");
@@ -1205,10 +1526,11 @@ function MembersTab() {
   const [grantNote, setGrantNote] = useState("");
   const [grantPaidAt, setGrantPaidAt] = useState(() => new Date().toISOString().slice(0, 10));
   const [grantActivationDeadline, setGrantActivationDeadline] = useState("");
+  const [grantStartDate, setGrantStartDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [granting, setGranting] = useState(false);
   const [grantError, setGrantError] = useState<string | null>(null);
   const [editingMember, setEditingMember] = useState(false);
-  const [memberForm, setMemberForm] = useState({ displayName: "", phone: "", dateOfBirth: "", notes: "" });
+  const [memberForm, setMemberForm] = useState(EMPTY_MEMBER_FORM);
   const [editingPkgId, setEditingPkgId] = useState<number | null>(null);
   const [pkgForm, setPkgForm] = useState({ total: "", used: "", expires: "", status: "active", activationDeadline: "", purchased: "", started: "" });
   const [extendingPkgId, setExtendingPkgId] = useState<number | null>(null);
@@ -1224,9 +1546,15 @@ function MembersTab() {
     try {
       await adminApi.updateMember(detail.member.id, {
         displayName: memberForm.displayName.trim(),
-        phone: memberForm.phone.trim() || null,
-        dateOfBirth: memberForm.dateOfBirth || null,
-        notes: memberForm.notes.trim() || null,
+        nickname: memberForm.nickname,
+        firstName: memberForm.firstName,
+        lastName: memberForm.lastName,
+        phone: memberForm.phone,
+        emergencyContactName: memberForm.emergencyContactName,
+        emergencyContactPhone: memberForm.emergencyContactPhone,
+        birthMonth: memberForm.birthMonth || null,
+        birthYear: memberForm.birthYear || null,
+        notes: memberForm.notes,
       });
       setEditingMember(false);
       setDetail(await adminApi.getMember(detail.member.id));
@@ -1249,11 +1577,14 @@ function MembersTab() {
     });
   }
 
-  /** Changing the start date moves the expiry by the same number of days, keeping the validity length. */
+  /** Changing the start date moves the expiry by the same number of days, keeping the validity length.
+   * Clearing it means "not started yet": the expiry is worked out again at their first booking. */
   function changeStartDate(value: string) {
     const prev = pkgForm.started;
     let expires = pkgForm.expires;
-    if (prev && value && expires) {
+    if (!value) {
+      expires = "";
+    } else if (prev && expires) {
       const deltaDays = (Date.parse(value) - Date.parse(prev)) / 86_400_000;
       expires = new Date(Date.parse(expires) + deltaDays * 86_400_000).toISOString().slice(0, 10);
     }
@@ -1269,9 +1600,10 @@ function MembersTab() {
         creditsUsed: Number(pkgForm.used || 0),
         expiresAt: pkgForm.expires ? new Date(`${pkgForm.expires}T23:59:59`).toISOString() : null,
         status: pkgForm.status,
-        ...(pkgForm.purchased && pkgForm.purchased !== studioDateKey(mp.purchased_at) ? { purchasedAt: pkgForm.purchased } : {}),
-        ...(pkgForm.started && pkgForm.started !== (mp.activated_at ? studioDateKey(mp.activated_at) : "")
-          ? { activatedAt: pkgForm.started }
+        // Each date is saved on its own; a blank start date means "not started yet".
+        ...(pkgForm.purchased !== studioDateKey(mp.purchased_at) ? { purchasedAt: pkgForm.purchased } : {}),
+        ...(pkgForm.started !== (mp.activated_at ? studioDateKey(mp.activated_at) : "")
+          ? { activatedAt: pkgForm.started || null }
           : {}),
       });
       // Applied after the edit above, since setting a deadline recomputes the expiry.
@@ -1368,11 +1700,24 @@ function MembersTab() {
     setDetail(await adminApi.getMember(id));
   }
 
+  async function removeMemberBooking(bookingId: number) {
+    if (!detail) return;
+    if (!window.confirm(REMOVE_BOOKING_CONFIRM(detail.member.display_name))) return;
+    setMemberError(null);
+    try {
+      await adminApi.removeBooking(bookingId);
+    } catch (err) {
+      setMemberError((err as Error).message);
+    }
+    setDetail(await adminApi.getMember(detail.member.id));
+  }
+
   function openGrantModal() {
     setGrantPackageId("");
     setGrantNote("");
     setGrantPaidAt(new Date().toISOString().slice(0, 10));
     setGrantActivationDeadline("");
+    setGrantStartDate(new Date().toISOString().slice(0, 10));
     setGrantError(null);
     setGrantModalOpen(true);
   }
@@ -1393,7 +1738,8 @@ function MembersTab() {
         true,
         grantNote.trim() || undefined,
         grantPaidAt,
-        grantActivationDeadline || undefined
+        grantActivationDeadline || undefined,
+        grantActivationDeadline ? undefined : grantStartDate || null
       );
       setGrantModalOpen(false);
       setDetail(await adminApi.getMember(detail.member.id));
@@ -1438,7 +1784,7 @@ function MembersTab() {
           <button className="bg-sage-500 text-white px-3 py-1 rounded-md">Add walk-in member</button>
         </form>
         <input
-          placeholder="Search by name or phone…"
+          placeholder="Search by name, nickname or phone…"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           className="w-full border border-sage-200 rounded-md px-2 py-1 mb-2"
@@ -1451,6 +1797,7 @@ function MembersTab() {
                 className="w-full text-left bg-white border border-sage-200 rounded-md p-2 hover:border-sage-400"
               >
                 <span className="font-medium">{m.display_name}</span>{" "}
+                {memberRealName(m) && <span className="text-sage-600 text-sm">({memberRealName(m)})</span>}{" "}
                 <span className="text-sage-400 text-sm">{m.phone ?? "no phone"}</span>
                 {!m.line_user_id && <span className="ml-2 text-xs text-amber-600">walk-in</span>}
               </button>
@@ -1473,12 +1820,66 @@ function MembersTab() {
                 }}
                 className="space-y-2 mb-2"
               >
-                <input required placeholder="Name" value={memberForm.displayName} onChange={(e) => setMemberForm({ ...memberForm, displayName: e.target.value })} className="w-full border border-sage-200 rounded-md px-2 py-1" />
-                <input placeholder="Phone" value={memberForm.phone} onChange={(e) => setMemberForm({ ...memberForm, phone: e.target.value })} className="w-full border border-sage-200 rounded-md px-2 py-1" />
-                <label className="block text-xs text-sage-500">
-                  Date of birth
-                  <input type="date" value={memberForm.dateOfBirth} onChange={(e) => setMemberForm({ ...memberForm, dateOfBirth: e.target.value })} className="block w-full border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
-                </label>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      ["nickname", "Nickname"],
+                      ["firstName", "First name"],
+                      ["lastName", "Last name"],
+                      ["phone", "Contact phone number"],
+                      ["emergencyContactName", "Emergency contact name"],
+                      ["emergencyContactPhone", "Emergency contact phone number"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <label key={key} className="block text-xs text-sage-500">
+                      {label}
+                      <input
+                        type={key.toLowerCase().includes("phone") ? "tel" : "text"}
+                        maxLength={100}
+                        value={memberForm[key]}
+                        onChange={(e) => setMemberForm({ ...memberForm, [key]: e.target.value })}
+                        className="block w-full border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800"
+                      />
+                    </label>
+                  ))}
+                  <label className="block text-xs text-sage-500">
+                    Birth month and year
+                    <span className="flex gap-2">
+                      <select
+                        value={memberForm.birthMonth}
+                        onChange={(e) => setMemberForm({ ...memberForm, birthMonth: e.target.value })}
+                        className="block flex-1 border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800"
+                      >
+                        <option value="">Month</option>
+                        {MONTH_NAMES.map((m, i) => (
+                          <option key={m} value={String(i + 1)}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        placeholder="Year"
+                        min={1900}
+                        max={new Date().getFullYear()}
+                        value={memberForm.birthYear}
+                        onChange={(e) => setMemberForm({ ...memberForm, birthYear: e.target.value })}
+                        className="block w-24 border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800"
+                      />
+                    </span>
+                  </label>
+                  <label className="block text-xs text-sage-500">
+                    LINE display name
+                    <input
+                      required
+                      value={memberForm.displayName}
+                      onChange={(e) => setMemberForm({ ...memberForm, displayName: e.target.value })}
+                      className="block w-full border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800"
+                    />
+                    {detail.member.line_user_id && <span className="text-sage-400">Updated from LINE each time they log in</span>}
+                  </label>
+                </div>
+                {memberError && <p className="text-red-600 text-sm">{memberError}</p>}
                 <textarea placeholder="Notes" value={memberForm.notes} onChange={(e) => setMemberForm({ ...memberForm, notes: e.target.value })} className="w-full border border-sage-200 rounded-md px-2 py-1 text-sm" rows={2} />
                 <div className="flex gap-3 text-sm">
                   <button className="bg-sage-500 text-white px-3 py-1 rounded-md">Save</button>
@@ -1491,12 +1892,7 @@ function MembersTab() {
                   <h2 className="font-semibold text-2xl flex-1">{detail.member.display_name}</h2>
                   <button
                     onClick={() => {
-                      setMemberForm({
-                        displayName: detail.member.display_name,
-                        phone: detail.member.phone ?? "",
-                        dateOfBirth: detail.member.date_of_birth ?? "",
-                        notes: detail.member.notes ?? "",
-                      });
+                      setMemberForm(memberToForm(detail.member));
                       setEditingMember(true);
                     }}
                     className="text-sm text-sage-600 underline"
@@ -1504,8 +1900,7 @@ function MembersTab() {
                     Edit details
                   </button>
                 </div>
-                <p className="text-sm text-sage-500">{detail.member.phone ?? "No phone on file"}</p>
-                {detail.member.date_of_birth && <p className="text-sm text-sage-500">Born {formatDateOnly(detail.member.date_of_birth)}</p>}
+                <MemberProfile member={detail.member} />
                 {detail.member.notes && <p className="text-sm text-sage-500 italic whitespace-pre-line">{detail.member.notes}</p>}
               </>
             )}
@@ -1633,6 +2028,20 @@ function MembersTab() {
                       className="block w-full border border-sage-200 rounded-md px-2 py-1 text-sm mt-0.5"
                     />
                   </label>
+                  {!grantActivationDeadline && (
+                    <label className="block text-xs text-sage-500">
+                      Start date
+                      <input
+                        type="date"
+                        value={grantStartDate}
+                        onChange={(e) => setGrantStartDate(e.target.value)}
+                        className="block w-full border border-sage-200 rounded-md px-2 py-1 text-sm mt-0.5"
+                      />
+                      <span className="block mt-0.5 text-sage-400">
+                        Leave blank if they haven't started yet — the package then starts at their first booking.
+                      </span>
+                    </label>
+                  )}
                   <label className="block text-xs text-sage-500">
                     Activation deadline (optional)
                     <input
@@ -1673,6 +2082,7 @@ function MembersTab() {
               <table className="w-full text-sm">
                 <thead className="bg-sage-50 text-left text-sage-500">
                   <tr>
+                    <th className="p-2 font-medium whitespace-nowrap">Package No.</th>
                     <th className="p-2 font-medium">Package</th>
                     <th className="p-2 font-medium">Status</th>
                     <th className="p-2 font-medium">Credits</th>
@@ -1689,6 +2099,7 @@ function MembersTab() {
                     .map((mp) => (
                       <Fragment key={mp.id}>
                         <tr className="border-t border-sage-100 align-top">
+                          <td className="p-2 whitespace-nowrap tabular-nums text-sage-600">{packageNumber(mp) ?? "—"}</td>
                           <td className="p-2 font-medium">{mp.package_name}</td>
                           <td className="p-2">
                             {mp.status}
@@ -1748,7 +2159,7 @@ function MembersTab() {
                           .filter((x) => x.member_package_id === mp.id)
                           .map((x) => (
                             <tr key={`ext-${x.id}`} className="text-xs text-sage-500">
-                              <td colSpan={8} className="px-2 pb-1">
+                              <td colSpan={9} className="px-2 pb-1">
                                 ↳ Extended {x.days != null ? `+${x.days} day${x.days === 1 ? "" : "s"}` : ""} on {formatDate(x.created_at)}
                                 {" "}({formatDate(x.old_expires_at)} → {formatDate(x.new_expires_at)})
                                 {x.admin_name && <> by {x.admin_name}</>}
@@ -1758,7 +2169,7 @@ function MembersTab() {
                           ))}
                         {extendingPkgId === mp.id && mp.expires_at && (
                           <tr className="border-t border-sage-100 bg-sage-50">
-                            <td colSpan={8} className="p-2">
+                            <td colSpan={9} className="p-2">
                               <form
                                 onSubmit={(e) => {
                                   e.preventDefault();
@@ -1808,7 +2219,7 @@ function MembersTab() {
                         )}
                         {editingPkgId === mp.id && (
                           <tr className="border-t border-sage-100 bg-sage-50">
-                            <td colSpan={8} className="p-2">
+                            <td colSpan={9} className="p-2">
                               <form
                                 onSubmit={(e) => {
                                   e.preventDefault();
@@ -1828,9 +2239,17 @@ function MembersTab() {
                                   Purchased
                                   <input type="date" required value={pkgForm.purchased} onChange={(e) => setPkgForm({ ...pkgForm, purchased: e.target.value })} className="block border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
                                 </label>
-                                <label className="text-xs text-sage-500" title="Changing the start date moves the expiry by the same number of days.">
+                                <label className="text-xs text-sage-500" title="Changing the start date moves the expiry by the same number of days. Leave blank if they haven't started: the package starts at their first booking.">
                                   Start date
-                                  <input type="date" value={pkgForm.started} onChange={(e) => changeStartDate(e.target.value)} className="block border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
+                                  <span className="flex gap-1 items-center">
+                                    <input type="date" value={pkgForm.started} onChange={(e) => changeStartDate(e.target.value)} className="block border border-sage-200 rounded-md px-2 py-1 text-sm text-sage-800" />
+                                    {pkgForm.started && (
+                                      <button type="button" onClick={() => changeStartDate("")} className="text-sage-600 underline">
+                                        clear
+                                      </button>
+                                    )}
+                                  </span>
+                                  {!pkgForm.started && <span className="block text-sage-400">Not started — starts at first booking</span>}
                                 </label>
                                 <label className="text-xs text-sage-500">
                                   Expires
@@ -1857,7 +2276,7 @@ function MembersTab() {
                     ))}
                   {detail.memberPackages.filter((mp) => showAllPackages || mp.status === "active").length === 0 && (
                     <tr>
-                      <td colSpan={8} className="p-2 text-sage-400">
+                      <td colSpan={9} className="p-2 text-sage-400">
                         No packages{showAllPackages ? "" : " — try “Show all”"}.
                       </td>
                     </tr>
@@ -1865,19 +2284,72 @@ function MembersTab() {
                 </tbody>
               </table>
             </div>
-            {memberError && <p className="text-red-600 text-sm mt-1">{memberError}</p>}
+            {memberError && !editingMember && <p className="text-red-600 text-sm mt-1">{memberError}</p>}
+
+            {detail.packageEligibility.length > 0 && (
+              <PackageEligibilityPanel
+                memberId={detail.member.id}
+                rows={detail.packageEligibility}
+                onChange={async () => setDetail(await adminApi.getMember(detail.member.id))}
+              />
+            )}
 
             <h3 className="font-medium mt-4">Recent bookings</h3>
-            <ul className="text-sm space-y-1">
-              {detail.bookingHistory.slice(0, 10).map((b) => (
-                <li key={b.id}>
-                  {b.class_name} — {formatDate(b.start_time)} — {adminBookingStatusLabel(b)}
-                  {bookingAddedByText(b, formatDateTime) && (
-                    <span className="text-xs text-sage-400"> ({bookingAddedByText(b, formatDateTime)})</span>
+            <div className="overflow-x-auto mt-1">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-sage-500">
+                    <th className="p-2 font-medium">Class date</th>
+                    <th className="p-2 font-medium">Start time</th>
+                    <th className="p-2 font-medium">Class</th>
+                    <th className="p-2 font-medium">Status</th>
+                    <th className="p-2 font-medium">Added by</th>
+                    <th className="p-2 font-medium">Date &amp; time added</th>
+                    <th className="p-2" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...detail.bookingHistory]
+                    .sort((a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime())
+                    .slice(0, 10)
+                    .map((b) => (
+                      <tr key={b.id} className="border-t border-sage-100 align-top">
+                        <td className="p-2 whitespace-nowrap">{formatDate(b.start_time, { timeZone: STUDIO_TZ })}</td>
+                        <td className="p-2 whitespace-nowrap">{formatClockTime(b.start_time)}</td>
+                        <td className="p-2 font-medium">{b.class_name}</td>
+                        <td className="p-2">
+                          <BookingStatusBadge status={b.status} />
+                          {b.added_retroactively ? (
+                            <span className="block mt-1 text-xs text-amber-700">Added retroactively</span>
+                          ) : null}
+                        </td>
+                        <td className="p-2 text-sage-600">{b.added_by_name ?? "Member"}</td>
+                        <td className="p-2 whitespace-nowrap text-sage-500">
+                          {formatDateTime(`${b.created_at.replace(" ", "T")}Z`, { timeZone: STUDIO_TZ })}
+                        </td>
+                        <td className="p-2 text-right">
+                          {REMOVABLE_BOOKING_STATUSES.includes(b.status) && (
+                            <button
+                              onClick={() => void removeMemberBooking(b.id)}
+                              className="text-xs text-red-500 hover:underline"
+                              title="Delete this booking (entered by mistake) and refund the credit"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  {detail.bookingHistory.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="p-2 text-sage-400">
+                        No bookings yet.
+                      </td>
+                    </tr>
                   )}
-                </li>
-              ))}
-            </ul>
+                </tbody>
+              </table>
+            </div>
 
             {detail.birthdayCoupons.length > 0 && (
               <>
@@ -1902,6 +2374,100 @@ function MembersTab() {
 
 const ADD_CLASS_RANGES = ["upcoming", "past", "all"] as const;
 type AddClassRange = (typeof ADD_CLASS_RANGES)[number];
+
+/** Members-only packages (e.g. 1 Month (Renewal)): can this member buy them, and admin overrides. */
+function PackageEligibilityPanel({
+  memberId,
+  rows,
+  onChange,
+}: {
+  memberId: number;
+  rows: PackageEligibilityRow[];
+  onChange: () => Promise<void>;
+}) {
+  const [untilDates, setUntilDates] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run(packageId: number, fn: () => Promise<unknown>) {
+    setBusy(packageId);
+    setError(null);
+    try {
+      await fn();
+      await onChange();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function status(r: PackageEligibilityRow): string {
+    if (r.override && !r.override.allowed) return "Blocked by admin";
+    if (r.eligible) {
+      const by = r.deadline ? `can buy until ${formatDateTime(r.deadline, { timeZone: STUDIO_TZ })}` : "can buy (no deadline)";
+      return r.override ? `${by} — allowed by admin` : by;
+    }
+    if (r.qualifyingExpiresAt) return `Not eligible — deadline passed (package expired ${formatDate(r.qualifyingExpiresAt, { timeZone: STUDIO_TZ })})`;
+    return "Not eligible — no qualifying package";
+  }
+
+  return (
+    <div className="mt-4">
+      <h3 className="font-medium">Members-only packages</h3>
+      <ul className="text-sm mt-1 space-y-2">
+        {rows.map((r) => (
+          <li key={r.packageId} className="border border-sage-100 rounded-md p-2">
+            <p>
+              <span className="font-medium">{r.packageName}</span>:{" "}
+              <span className={r.eligible ? "text-sage-700" : "text-amber-700"}>{status(r)}</span>
+            </p>
+            <div className="flex flex-wrap items-center gap-2 mt-1 text-xs">
+              <input
+                type="date"
+                value={untilDates[r.packageId] ?? ""}
+                onChange={(e) => setUntilDates({ ...untilDates, [r.packageId]: e.target.value })}
+                className="border border-sage-200 rounded-md px-2 py-0.5"
+                title="Last day they may buy (leave empty for no deadline)"
+              />
+              <button
+                disabled={busy === r.packageId}
+                onClick={() =>
+                  void run(r.packageId, () =>
+                    adminApi.setPackageEligibility(memberId, r.packageId, {
+                      allowed: true,
+                      eligibleUntil: untilDates[r.packageId] || null,
+                    })
+                  )
+                }
+                className="bg-sage-500 disabled:bg-sage-200 text-white px-2 py-0.5 rounded-md"
+              >
+                Allow{untilDates[r.packageId] ? " until date" : ""}
+              </button>
+              <button
+                disabled={busy === r.packageId}
+                onClick={() => void run(r.packageId, () => adminApi.setPackageEligibility(memberId, r.packageId, { allowed: false }))}
+                className="text-red-600 underline"
+              >
+                Block
+              </button>
+              {r.override && (
+                <button
+                  disabled={busy === r.packageId}
+                  onClick={() => void run(r.packageId, () => adminApi.clearPackageEligibility(memberId, r.packageId))}
+                  className="text-sage-600 underline"
+                >
+                  Reset to automatic
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+      {error && <p className="text-red-600 text-sm mt-1">{error}</p>}
+    </div>
+  );
+}
 
 function AddClassModal({
   member,
@@ -2137,6 +2703,7 @@ const EMPTY_PACKAGE_FORM = {
   oneTimePerPerson: false,
   sortOrder: "0",
   saleEndsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = no deadline
+  requiresPackageIds: [] as number[], // members-only: holders of these can buy until their package expires
 };
 
 const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -2161,6 +2728,7 @@ function packageToForm(p: PackageCatalogRow): typeof EMPTY_PACKAGE_FORM {
     oneTimePerPerson: !!p.one_time_per_person,
     sortOrder: String(p.sort_order ?? 0),
     saleEndsAt: p.sale_ends_at ? toBangkokInput(p.sale_ends_at) : "",
+    requiresPackageIds: p.requires_package_ids ? (JSON.parse(p.requires_package_ids) as number[]) : [],
   };
 }
 
@@ -2232,6 +2800,7 @@ function PackageCatalogTab() {
       oneTimePerPerson: form.oneTimePerPerson ? 1 : 0,
       sortOrder: optionalInt(form.sortOrder) ?? 0,
       saleEndsAt: form.saleEndsAt || null,
+      requiresPackageIds: form.requiresPackageIds,
     };
     setSaving(true);
     try {
@@ -2340,6 +2909,50 @@ function PackageCatalogTab() {
               </div>
             </fieldset>
           )}
+          <fieldset className="text-sm">
+            <legend className="text-xs text-sage-500 mb-1">
+              Members only — who can see and buy this (none ticked = everyone). A member holding one of these can buy it
+              up to their package's expiry date; adjust individual members from their member page.
+            </legend>
+            <div className="flex flex-wrap gap-3">
+              {items
+                .filter((p) => p.id !== editing)
+                .map((p) => (
+                  <label key={p.id} className={`flex items-center gap-1 ${p.active ? "" : "text-sage-400"}`}>
+                    <input
+                      type="checkbox"
+                      checked={form.requiresPackageIds.includes(p.id)}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          requiresPackageIds: e.target.checked
+                            ? [...form.requiresPackageIds, p.id]
+                            : form.requiresPackageIds.filter((id) => id !== p.id),
+                        })
+                      }
+                    />
+                    {p.name}
+                  </label>
+                ))}
+            </div>
+            {editing !== "new" && editing != null && (
+              <label className="flex items-center gap-1 mt-1">
+                <input
+                  type="checkbox"
+                  checked={form.requiresPackageIds.includes(editing)}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      requiresPackageIds: e.target.checked
+                        ? [...form.requiresPackageIds, editing]
+                        : form.requiresPackageIds.filter((id) => id !== editing),
+                    })
+                  }
+                />
+                This package itself (holders can renew again)
+              </label>
+            )}
+          </fieldset>
           {error && <p className="text-red-600 text-sm">{error}</p>}
           <div className="flex gap-3">
             <button disabled={saving} className="bg-sage-500 disabled:bg-sage-200 text-white px-3 py-1.5 rounded-md text-sm">
@@ -2369,7 +2982,10 @@ function PackageCatalogTab() {
           <tbody>
             {items.map((p) => (
               <tr key={p.id} className="border-t border-sage-100">
-                <td className="p-2">{p.name}</td>
+                <td className="p-2">
+                  {p.name}
+                  {p.requires_package_ids && <span className="ml-2 text-xs text-amber-700">members only</span>}
+                </td>
                 <td className="p-2">
                   {(p.price_cents / 100).toFixed(2)} {p.currency}
                 </td>
@@ -2381,7 +2997,7 @@ function PackageCatalogTab() {
                 <td className="p-2 whitespace-nowrap">
                   {p.sale_ends_at ? (
                     <span className={new Date(p.sale_ends_at) <= new Date() ? "text-sage-400" : ""}>
-                      {formatDateTime(p.sale_ends_at, { timeZone: "Asia/Bangkok" })}
+                      {formatDateTime(p.sale_ends_at, { timeZone: STUDIO_TZ })}
                       {new Date(p.sale_ends_at) <= new Date() && " · ended"}
                     </span>
                   ) : (
@@ -2543,6 +3159,120 @@ function ExpiryFlagsTab() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+// -- Package expiry reminders ------------------------------------------------
+
+const REMINDER_KIND_LABEL: Record<"3_days" | "last_day", string> = {
+  "3_days": "3 days before",
+  last_day: "Last day",
+};
+
+const SKIP_REASON_LABEL: Record<"no_line" | "no_classes_left", string> = {
+  no_line: "Won't send — member has no LINE login",
+  no_classes_left: "Won't send — no classes left",
+};
+
+function ExpiryRemindersTab() {
+  const [sent, setSent] = useState<SentExpiryReminderRow[]>([]);
+  const [upcoming, setUpcoming] = useState<UpcomingExpiryReminderRow[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    adminApi
+      .expiryReminders()
+      .then((r) => {
+        setSent(r.sent);
+        setUpcoming(r.upcoming);
+      })
+      .catch((e) => setError(String(e)))
+      .finally(() => setLoaded(true));
+  }, []);
+
+  if (!loaded) return <p className="text-sage-400">Loading…</p>;
+
+  return (
+    <div className="space-y-6">
+      {error && <p className="text-red-600 text-sm">{error}</p>}
+      <section>
+        <h2 className="text-lg font-semibold mb-1">Upcoming (next 14 days)</h2>
+        <p className="text-sm text-sage-500 mb-3">
+          LINE reminders go out from 09:00 Thailand time on the send date. Extending a package moves its reminders to the
+          new expiry date.
+        </p>
+        {upcoming.length === 0 ? (
+          <p className="text-sage-400">No reminders due in the next 14 days.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm bg-white border border-sage-100 rounded-lg">
+              <thead className="text-left text-sage-500">
+                <tr>
+                  <th className="p-2">Send date</th>
+                  <th className="p-2">Member</th>
+                  <th className="p-2">Package</th>
+                  <th className="p-2">Reminder</th>
+                  <th className="p-2">Last valid day</th>
+                  <th className="p-2">Classes left</th>
+                </tr>
+              </thead>
+              <tbody>
+                {upcoming.map((r) => (
+                  <tr
+                    key={`${r.member_package_id}:${r.kind}`}
+                    className={`border-t border-sage-100 ${r.skip_reason ? "text-gray-400" : ""}`}
+                  >
+                    <td className="p-2 whitespace-nowrap">{formatDateOnly(r.send_date)}</td>
+                    <td className="p-2">{r.user_name}</td>
+                    <td className="p-2">{r.package_name}</td>
+                    <td className="p-2">
+                      {REMINDER_KIND_LABEL[r.kind]}
+                      {r.skip_reason && <div className="text-xs text-amber-600">{SKIP_REASON_LABEL[r.skip_reason]}</div>}
+                    </td>
+                    <td className="p-2 whitespace-nowrap">{formatDateOnly(r.expiry_date)}</td>
+                    <td className="p-2">{r.credits_left ?? "Unlimited"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      <section>
+        <h2 className="text-lg font-semibold mb-3">Sent</h2>
+        {sent.length === 0 ? (
+          <p className="text-sage-400">No reminders sent yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm bg-white border border-sage-100 rounded-lg">
+              <thead className="text-left text-sage-500">
+                <tr>
+                  <th className="p-2">Sent</th>
+                  <th className="p-2">Member</th>
+                  <th className="p-2">Package</th>
+                  <th className="p-2">Reminder</th>
+                  <th className="p-2">Last valid day</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sent.map((r) => (
+                  <tr key={r.id} className="border-t border-sage-100">
+                    <td className="p-2 whitespace-nowrap">
+                      {formatDateTime(r.sent_at.replace(" ", "T") + "Z", { timeZone: STUDIO_TZ })}
+                    </td>
+                    <td className="p-2">{r.user_name}</td>
+                    <td className="p-2">{r.package_name}</td>
+                    <td className="p-2">{REMINDER_KIND_LABEL[r.kind]}</td>
+                    <td className="p-2 whitespace-nowrap">{formatDateOnly(r.expiry_date)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

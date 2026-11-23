@@ -18,6 +18,7 @@ export interface PackageRow {
   active: number;
   sale_ends_at: string | null; // UTC ISO; no new purchases after this
   deleted_at: string | null; // soft-deleted from the catalog
+  requires_package_ids: string | null; // JSON array; members-only package (see packageEligibility.ts)
 }
 
 /** Whether new purchases are allowed. Inactive, soft-deleted or past-deadline packages stay usable
@@ -46,6 +47,34 @@ export interface MemberPackageRow {
   note: string | null;
   activation_deadline: string | null; // YYYY-MM-DD, studio-local
   extension_days: number; // total days added by admin extensions
+  package_year: number | null; // package number (e.g. 2026-03), set once paid; see assignPackageNumber
+  package_seq: number | null;
+}
+
+/** Gives a paid package its per-member number (YYYY-NN, year of purchase in studio time, restarting
+ * each year). No-op if it already has one, so later edits to the purchased/start date never renumber.
+ * The counter table makes sure a number is never issued twice. */
+export async function assignPackageNumber(env: Env, memberPackageId: number): Promise<void> {
+  const mp = await env.DB.prepare("SELECT user_id, purchased_at, package_seq FROM member_packages WHERE id = ?")
+    .bind(memberPackageId)
+    .first<{ user_id: number; purchased_at: string; package_seq: number | null }>();
+  if (!mp || mp.package_seq != null) return;
+  // purchased_at is either SQLite UTC "YYYY-MM-DD HH:MM:SS" or a full ISO string.
+  const iso = mp.purchased_at.includes("T") ? mp.purchased_at : `${mp.purchased_at.replace(" ", "T")}Z`;
+  const year = Number(dateOnlyInTz(iso, env.TIMEZONE).slice(0, 4));
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO member_package_number_counters (user_id, year, last_seq)
+       SELECT ?1, ?2, 1 FROM member_packages WHERE id = ?3 AND package_seq IS NULL
+       ON CONFLICT (user_id, year) DO UPDATE SET last_seq = last_seq + 1`
+    ).bind(mp.user_id, year, memberPackageId),
+    env.DB.prepare(
+      `UPDATE member_packages
+       SET package_year = ?2,
+           package_seq = (SELECT last_seq FROM member_package_number_counters WHERE user_id = ?1 AND year = ?2)
+       WHERE id = ?3 AND package_seq IS NULL`
+    ).bind(mp.user_id, year, memberPackageId),
+  ]);
 }
 
 export async function listActivePackages(env: Env): Promise<PackageRow[]> {
@@ -200,6 +229,10 @@ export async function activateMemberPackage(env: Env, memberPackageId: number): 
   const mp = await getMemberPackage(env, memberPackageId);
   if (!mp || mp.status !== "pending_payment") return;
 
+  // Paid = purchased: this is when the package gets its number (also for renewals and packages
+  // bought in advance that won't start yet).
+  await assignPackageNumber(env, memberPackageId);
+
   if (mp.combined_from_member_package_id) {
     await env.DB.prepare("UPDATE member_packages SET status = 'paid_not_activated' WHERE id = ?")
       .bind(memberPackageId)
@@ -269,15 +302,17 @@ export function validityExpiry(pkg: PackageRow, fromIso: string, timeZone: strin
   return computeExpiry(endOfLocalDayIso(lastDate, timeZone), extensionDays, "day");
 }
 
-/** First use of a package that's waiting on its activation deadline: start the validity clock
- * now (or at the deadline, if that already passed). No-op for packages already started. */
+/** First use of a package that hasn't started yet (it has an activation deadline, or an admin left
+ * its start date blank): start the validity clock now (or at the deadline, if that already passed).
+ * No-op for packages already started. */
 export async function startPackageClockOnFirstUse(env: Env, memberPackageId: number): Promise<void> {
   const mp = await getMemberPackage(env, memberPackageId);
-  if (!mp || mp.status !== "active" || mp.activated_at || !mp.activation_deadline) return;
+  if (!mp || mp.status !== "active" || mp.activated_at) return;
   const pkg = await getPackage(env, mp.package_id);
   if (!pkg) return;
-  const deadlineEnd = endOfLocalDayIso(mp.activation_deadline, env.TIMEZONE);
-  const startedAt = new Date().toISOString() < deadlineEnd ? new Date().toISOString() : deadlineEnd;
+  const now = new Date().toISOString();
+  const deadlineEnd = mp.activation_deadline ? endOfLocalDayIso(mp.activation_deadline, env.TIMEZONE) : null;
+  const startedAt = deadlineEnd && deadlineEnd < now ? deadlineEnd : now;
   const expiresAt = validityExpiry(pkg, startedAt, env.TIMEZONE, mp.extension_days);
   await env.DB.prepare(
     "UPDATE member_packages SET activated_at = ?, expires_at = ? WHERE id = ? AND activated_at IS NULL"

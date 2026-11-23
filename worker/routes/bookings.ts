@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../types.ts";
 import { attachUser, requireUser } from "../middleware/auth.ts";
-import { cancelBooking, createBooking } from "../lib/bookings.ts";
+import { cancelBooking, createBooking, previewCancellation } from "../lib/bookings.ts";
 import { bookWithBirthdayCoupon } from "../lib/coupons.ts";
 
 const bookings = new Hono<AppEnv>();
@@ -79,13 +79,22 @@ bookings.get("/:id", requireUser, async (c) => {
   return c.json({ booking });
 });
 
+bookings.get("/:id/cancel-preview", requireUser, async (c) => {
+  const user = c.get("user")!;
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return c.json({ error: "Invalid booking id" }, 400);
+  const result = await previewCancellation(c.env, { bookingId: id, actingUserId: user.id });
+  if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 404);
+  return c.json(result.data);
+});
+
 bookings.delete("/:id", requireUser, async (c) => {
   const user = c.get("user")!;
   const id = Number(c.req.param("id"));
   if (!Number.isInteger(id)) return c.json({ error: "Invalid booking id" }, 400);
 
   const result = await cancelBooking(c.env, { bookingId: id, actingUserId: user.id, isAdmin: false });
-  if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 403 | 404);
+  if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 403 | 404 | 409);
   return c.json(result.data);
 });
 

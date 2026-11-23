@@ -3,7 +3,6 @@ import { pushLineMessage } from "./line.ts";
 import {
   capacityFor,
   getSessionById,
-  isSessionConfirmed,
   minCapacityFor,
   type ClassSessionRow,
 } from "./db.ts";
@@ -16,7 +15,7 @@ import {
   remainingCredits,
   startPackageClockOnFirstUse,
 } from "./packages.ts";
-import { getLateBookingGraceMinutes, getSettingNumber } from "./settings.ts";
+import { getLateBookingGraceMinutes, getLateCancelWindowMinutes, getSettingNumber } from "./settings.ts";
 import { notifyNextWaiting } from "./waitlist.ts";
 import { formatDateTimeForMessage } from "./dateFormat.ts";
 
@@ -36,6 +35,7 @@ interface BookingRow {
   credit_value_cents: number | null;
   status: string;
   credit_refunded: number;
+  cancelled_at: string | null;
 }
 
 async function getBookingRow(env: Env, id: number): Promise<BookingRow | null> {
@@ -43,10 +43,16 @@ async function getBookingRow(env: Env, id: number): Promise<BookingRow | null> {
   return row ?? null;
 }
 
-/** Recomputes a session's status from current confirmed bookings. Status only ever
- * advances (scheduled -> confirmed/full); studio cancellations and completion are
- * handled by their own explicit actions, never overwritten here (section 4, 9). */
-export async function recomputeSessionStatus(env: Env, classSessionId: number): Promise<void> {
+/** Recomputes a session's status from current confirmed bookings. Status normally only
+ * advances (scheduled -> confirmed/full); studio cancellations and completion are handled by
+ * their own explicit actions, never overwritten here (section 4, 9). `allowDowngrade` is for an
+ * admin changing the session's minimum/capacity: raising the minimum above the current bookings
+ * puts the class back to "scheduled" (unless it was opened manually). */
+export async function recomputeSessionStatus(
+  env: Env,
+  classSessionId: number,
+  opts: { allowDowngrade?: boolean } = {}
+): Promise<void> {
   const session = await getSessionById(env, classSessionId);
   if (!session) return;
   if (session.status === "cancelled_by_studio" || session.status === "completed") return;
@@ -63,6 +69,21 @@ export async function recomputeSessionStatus(env: Env, classSessionId: number): 
     (session.min_confirm_value_cents != null && session.booked_value_cents >= session.min_confirm_value_cents)
   ) {
     next = "confirmed";
+  }
+
+  if (opts.allowDowngrade) {
+    const meetsMinimum =
+      session.opened_manually === 1 ||
+      session.booked_count >= minCapacity ||
+      (session.min_confirm_value_cents != null && session.booked_value_cents >= session.min_confirm_value_cents);
+    const target: ClassSessionRow["status"] =
+      session.booked_count >= capacity ? "full" : meetsMinimum ? "confirmed" : "scheduled";
+    if (target !== session.status) {
+      await env.DB.prepare("UPDATE class_sessions SET status = ? WHERE id = ? AND status = ?")
+        .bind(target, classSessionId, session.status)
+        .run();
+    }
+    return;
   }
 
   const rank = { scheduled: 0, confirmed: 1, full: 2 } as Record<string, number>;
@@ -281,13 +302,62 @@ async function refundCredit(env: Env, booking: BookingRow): Promise<void> {
   }
 }
 
-/** Section 10: member-initiated cancellation. Free by default. The only time a credit is
- * taken is when cancelling would leave exactly one person still booked in the class AND
- * it's within the solo-spot window of the class start. */
+/** What a late cancellation / no-show costs: class-based packages (and birthday coupons) keep
+ * the credit spent at booking; unlimited (monthly-type) packages lose 1 day of validity. */
+export type CancellationPenalty = "none" | "credit" | "day";
+
+/** Cancellation rules: a member must give at least `late_cancel_window_minutes` (2 hours) notice
+ * when the class is sitting exactly at its minimum (cancelling would drop it below) or is fully
+ * booked (someone else could have had the spot). Any other booking count — below the minimum, or
+ * above it but not full — can be cancelled any time before class at no cost. */
+export async function cancellationPenaltyApplies(env: Env, session: ClassSessionRow): Promise<boolean> {
+  const windowMinutes = await getLateCancelWindowMinutes(env);
+  const minutesUntilStart = (new Date(session.start_time).getTime() - Date.now()) / 60_000;
+  if (minutesUntilStart >= windowMinutes) return false;
+  const atMinimum = session.booked_count === minCapacityFor(session);
+  const full = session.booked_count >= capacityFor(session);
+  return atMinimum || full;
+}
+
+async function penaltyKindFor(env: Env, booking: BookingRow): Promise<CancellationPenalty> {
+  if (booking.member_package_id) {
+    const mp = await getMemberPackage(env, booking.member_package_id);
+    if (mp && mp.credits_total == null) return "day";
+  }
+  return "credit";
+}
+
+/** Applies the penalty for a late cancel / no-show. For a monthly-type package the class itself
+ * isn't counted as used (its usage counter is returned) and 1 day comes off the expiry instead. */
+async function applyPenalty(env: Env, booking: BookingRow, kind: CancellationPenalty): Promise<void> {
+  if (kind !== "day" || !booking.member_package_id) return;
+  await refundCredit(env, { ...booking, birthday_coupon_id: null });
+  const mp = await getMemberPackage(env, booking.member_package_id);
+  if (!mp?.expires_at) return;
+  const newExpiry = new Date(new Date(mp.expires_at).getTime() - 24 * 60 * 60 * 1000).toISOString();
+  await env.DB.prepare("UPDATE member_packages SET expires_at = ? WHERE id = ? AND expires_at = ?")
+    .bind(newExpiry, mp.id, mp.expires_at)
+    .run();
+}
+
+/** Lets the member see, before confirming, whether cancelling now would cost them anything. */
+export async function previewCancellation(
+  env: Env,
+  params: { bookingId: number; actingUserId: number }
+): Promise<BookingResult<{ penalty: CancellationPenalty; windowMinutes: number }>> {
+  const booking = await getBookingRow(env, params.bookingId);
+  if (!booking || booking.user_id !== params.actingUserId) return { ok: false, status: 404, error: "Booking not found" };
+  const session = await getSessionById(env, booking.class_session_id);
+  if (!session) return { ok: false, status: 404, error: "Class not found" };
+  const penalty = (await cancellationPenaltyApplies(env, session)) ? await penaltyKindFor(env, booking) : "none";
+  return { ok: true, data: { penalty, windowMinutes: await getLateCancelWindowMinutes(env) } };
+}
+
+/** Member-initiated (or admin-on-behalf) cancellation, per the rules in `cancellationPenaltyApplies`. */
 export async function cancelBooking(
   env: Env,
   params: { bookingId: number; actingUserId: number; isAdmin: boolean }
-): Promise<BookingResult<{ status: string; creditRefunded: boolean }>> {
+): Promise<BookingResult<{ status: string; creditRefunded: boolean; penalty: CancellationPenalty }>> {
   const booking = await getBookingRow(env, params.bookingId);
   if (!booking) return { ok: false, status: 404, error: "Booking not found" };
   if (!params.isAdmin && booking.user_id !== params.actingUserId) {
@@ -303,28 +373,33 @@ export async function cancelBooking(
     return { ok: false, status: 400, error: "Cannot cancel a class that has already started" };
   }
 
-  const soloSpotWindowMinutes = await getSettingNumber(env, "solo_spot_cancel_window_minutes");
-  const minutesUntilStart = (new Date(session.start_time).getTime() - Date.now()) / 60_000;
-  const wouldLeaveOneSpot = session.booked_count - 1 === 1;
-  const refund = !(wouldLeaveOneSpot && minutesUntilStart < soloSpotWindowMinutes);
-  const newStatus = !refund ? "late_cancelled" : "cancelled_by_member";
+  const penalty = (await cancellationPenaltyApplies(env, session)) ? await penaltyKindFor(env, booking) : "none";
+  const newStatus = penalty === "none" ? "cancelled_by_member" : "late_cancelled";
 
-  await env.DB.prepare(
-    "UPDATE bookings SET status = ?, credit_refunded = ?, cancelled_at = datetime('now') WHERE id = ?"
+  // Conditional on still being confirmed so a double-submit can't refund/penalise twice.
+  const update = await env.DB.prepare(
+    "UPDATE bookings SET status = ?, credit_refunded = ?, cancelled_at = datetime('now') WHERE id = ? AND status = 'confirmed'"
   )
-    .bind(newStatus, refund ? 1 : 0, booking.id)
+    .bind(newStatus, penalty === "none" ? 1 : 0, booking.id)
     .run();
+  if (update.meta.changes === 0) {
+    return { ok: false, status: 409, error: "Booking was already cancelled" };
+  }
 
-  if (refund) await refundCredit(env, booking);
+  if (penalty === "none") await refundCredit(env, booking);
+  else await applyPenalty(env, booking, penalty);
 
   await notifyNextWaiting(env, booking.class_session_id);
 
-  return { ok: true, data: { status: newStatus, creditRefunded: refund } };
+  return { ok: true, data: { status: newStatus, creditRefunded: penalty === "none", penalty } };
 }
 
-/** Admin marks a member absent after class time. Same minimum-attendance exception as
- * late cancellation (section 10). */
-export async function markNoShow(env: Env, bookingId: number): Promise<BookingResult<{ creditRefunded: boolean }>> {
+/** Admin marks a member absent. A no-show always carries the late-cancellation penalty
+ * (1 class credit, or 1 day off a monthly-type package). */
+export async function markNoShow(
+  env: Env,
+  bookingId: number
+): Promise<BookingResult<{ creditRefunded: boolean; penalty: CancellationPenalty }>> {
   const booking = await getBookingRow(env, bookingId);
   if (!booking) return { ok: false, status: 404, error: "Booking not found" };
   // "attended" too: bookings switch to attended automatically once the class ends, so the
@@ -335,15 +410,18 @@ export async function markNoShow(env: Env, bookingId: number): Promise<BookingRe
   const session = await getSessionById(env, booking.class_session_id);
   if (!session) return { ok: false, status: 404, error: "Class not found" };
 
-  const refund = !isSessionConfirmed(session);
-  await env.DB.prepare(
-    "UPDATE bookings SET status = 'no_show', credit_refunded = ?, cancelled_at = datetime('now') WHERE id = ?"
+  const update = await env.DB.prepare(
+    "UPDATE bookings SET status = 'no_show', credit_refunded = 0, cancelled_at = datetime('now') WHERE id = ? AND status = ?"
   )
-    .bind(refund ? 1 : 0, booking.id)
+    .bind(booking.id, booking.status)
     .run();
-  if (refund) await refundCredit(env, booking);
+  if (update.meta.changes === 0) {
+    return { ok: false, status: 409, error: "Booking status changed — reload and try again" };
+  }
+  const penalty = await penaltyKindFor(env, booking);
+  await applyPenalty(env, booking, penalty);
 
-  return { ok: true, data: { creditRefunded: refund } };
+  return { ok: true, data: { creditRefunded: false, penalty } };
 }
 
 /** Once a class has ended, every booking still "confirmed" becomes "attended" (the admin can
@@ -367,6 +445,57 @@ export async function markAttended(env: Env, bookingId: number): Promise<Booking
   }
   await env.DB.prepare("UPDATE bookings SET status = 'attended' WHERE id = ?").bind(booking.id).run();
   return { ok: true };
+}
+
+/** Admin deletes a booking entered by mistake (e.g. attendance recorded on the wrong day), undoing
+ * whatever it cost the member: the package credit / birthday coupon comes back, and a no-show's
+ * 1-day expiry penalty on a monthly-type package is returned. Cancelled bookings have already been
+ * settled, so only active ones (confirmed / attended / no-show) can be removed. */
+export async function adminRemoveBooking(
+  env: Env,
+  bookingId: number
+): Promise<BookingResult<{ creditRefunded: boolean; dayRestored: boolean }>> {
+  const booking = await getBookingRow(env, bookingId);
+  if (!booking) return { ok: false, status: 404, error: "Booking not found" };
+  if (!["confirmed", "attended", "no_show"].includes(booking.status)) {
+    return { ok: false, status: 400, error: `Only active bookings can be removed (status: ${booking.status})` };
+  }
+
+  const del = await env.DB.prepare("DELETE FROM bookings WHERE id = ? AND status = ?")
+    .bind(booking.id, booking.status)
+    .run();
+  if (del.meta.changes === 0) {
+    return { ok: false, status: 409, error: "Booking status changed — reload and try again" };
+  }
+
+  // A no-show set via markNoShow (which stamps cancelled_at) on a monthly-type package already had
+  // its usage returned and 1 day taken off the expiry — give the day back instead of a credit.
+  // No-shows the admin entered directly via adminCreateBooking carry no penalty, only the credit.
+  const dayPenalised =
+    booking.status === "no_show" && booking.cancelled_at != null && (await penaltyKindFor(env, booking)) === "day";
+  let dayRestored = false;
+  if (dayPenalised) {
+    const mp = await getMemberPackage(env, booking.member_package_id!);
+    if (mp?.expires_at) {
+      const newExpiry = new Date(new Date(mp.expires_at).getTime() + 24 * 60 * 60 * 1000).toISOString();
+      await env.DB.prepare("UPDATE member_packages SET expires_at = ? WHERE id = ? AND expires_at = ?")
+        .bind(newExpiry, mp.id, mp.expires_at)
+        .run();
+      dayRestored = true;
+    }
+  } else {
+    await refundCredit(env, booking);
+  }
+
+  const session = await getSessionById(env, booking.class_session_id);
+  if (session && booking.status === "confirmed" && new Date(session.start_time).getTime() > Date.now()) {
+    await notifyNextWaiting(env, booking.class_session_id);
+  }
+
+  return {
+    ok: true,
+    data: { creditRefunded: !dayPenalised && !!(booking.member_package_id || booking.birthday_coupon_id), dayRestored },
+  };
 }
 
 /** Section 12-13: studio cancels an entire class. Every confirmed booking is auto-refunded;

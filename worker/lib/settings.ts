@@ -4,7 +4,7 @@ import type { Env } from "../env.d.ts";
 export type SettingKey =
   | "booking_window_days"
   | "late_booking_grace_minutes"
-  | "solo_spot_cancel_window_minutes"
+  | "late_cancel_window_minutes"
   | "default_max_class_capacity"
   | "waitlist_claim_minutes"
   | "renewal_extend_fee_cents"
@@ -32,6 +32,16 @@ export async function getLateBookingGraceMinutes(env: Env): Promise<number> {
     return await getSettingNumber(env, "late_booking_grace_minutes");
   } catch {
     return 15;
+  }
+}
+
+/** Members must cancel at least this many minutes before class when the class is at its minimum
+ * or full (default 120 = 2 hours). */
+export async function getLateCancelWindowMinutes(env: Env): Promise<number> {
+  try {
+    return await getSettingNumber(env, "late_cancel_window_minutes");
+  } catch {
+    return 120;
   }
 }
 

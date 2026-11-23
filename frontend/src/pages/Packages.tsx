@@ -111,8 +111,9 @@ export function Packages() {
   }
 
   useEffect(() => {
+    // Members-only packages depend on who's logged in.
     api.listPackages().then((r) => setCatalog(r.packages));
-  }, []);
+  }, [user]);
   useEffect(loadMine, [user]);
 
   async function purchase(pkg: PackageCatalogItem, renewOldMemberPackageId: number | undefined = renewFor?.id) {
@@ -366,6 +367,13 @@ export function Packages() {
                 {pkg.sale_ends_at && (
                   <p className="text-xs text-amber-700 mt-1">
                     {t("packages.saleEnds", { date: formatDateTime(pkg.sale_ends_at, { timeZone: "Asia/Bangkok" }) })}
+                  </p>
+                )}
+                {pkg.members_only && (
+                  <p className="text-xs text-amber-700 mt-1">
+                    {pkg.buy_by
+                      ? t("packages.membersOnlyBuyBy", { date: formatDateTime(pkg.buy_by, { timeZone: "Asia/Bangkok" }) })
+                      : t("packages.membersOnly")}
                   </p>
                 )}
                 {pkg.shared === 1 && <p className="text-xs text-sage-400 mt-1">{t("packages.sharedPool")}</p>}

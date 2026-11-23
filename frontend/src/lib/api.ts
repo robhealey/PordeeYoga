@@ -63,8 +63,12 @@ export const api = {
     }),
   myBookings: () => request<{ bookings: MyBooking[] }>("/bookings/me"),
   getBooking: (id: number) => request<{ booking: BookingDetail }>(`/bookings/${id}`),
+  cancelPreview: (id: number) =>
+    request<{ penalty: "none" | "credit" | "day"; windowMinutes: number }>(`/bookings/${id}/cancel-preview`),
   cancelBooking: (id: number) =>
-    request<{ status: string; creditRefunded: boolean }>(`/bookings/${id}`, { method: "DELETE" }),
+    request<{ status: string; creditRefunded: boolean; penalty: "none" | "credit" | "day" }>(`/bookings/${id}`, {
+      method: "DELETE",
+    }),
 
   joinWaitlist: (classSessionId: number, memberPackageId?: number) =>
     request<{ entry: WaitlistEntry }>("/waitlist", {
@@ -176,6 +180,8 @@ export interface PackageCatalogItem {
   one_time_per_person: number;
   active: number;
   sale_ends_at: string | null; // UTC ISO; promo stops selling after this
+  members_only: boolean; // only current holders of certain packages can see/buy it
+  buy_by: string | null; // UTC ISO; this member's last chance to buy a members-only package
 }
 
 export interface MemberPackage {
