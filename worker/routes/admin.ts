@@ -638,7 +638,64 @@ function cleanMemberProfile(body: Record<string, unknown>): { ok: true; values: 
 
 const MEMBER_LIST_COLUMNS = "id, line_user_id, display_name, nickname, first_name, last_name, phone, role, created_at";
 
+/** Admin list status of a member's package situation, most useful one first. */
+type MemberPackageStatus = "active" | "expiring" | "pending_activation" | "pending_payment" | "expired" | "none";
+
+const EXPIRING_SOON_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** SQLite datetime('now') values have no zone marker; they are UTC. */
+function parseDbTime(v: string): number {
+  return Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : v.replace(" ", "T") + "Z");
+}
+
+interface MemberPackageSummaryRow {
+  user_id: number;
+  package_name: string;
+  status: string;
+  credits_total: number | null;
+  credits_used: number;
+  activated_at: string | null;
+  expires_at: string | null;
+  purchased_at: string;
+}
+
+/** Picks the package that best describes where a member stands (usable now > waiting to start >
+ * awaiting payment > lapsed) and how it should be labelled in the admin member list. */
+function summarisePackages(rows: MemberPackageSummaryRow[], now: number) {
+  const ranked = rows
+    .map((mp) => {
+      const expires = mp.expires_at ? parseDbTime(mp.expires_at) : null;
+      const usedUp = mp.credits_total != null && mp.credits_used >= mp.credits_total;
+      let status: MemberPackageStatus;
+      if (mp.status === "pending_payment") status = "pending_payment";
+      else if (mp.status === "paid_not_activated" || (mp.status === "active" && !mp.activated_at)) status = "pending_activation";
+      else if (mp.status === "active" && !usedUp && (expires == null || expires > now))
+        status = expires != null && expires - now <= EXPIRING_SOON_MS ? "expiring" : "active";
+      else status = "expired";
+      return { mp, status, expires };
+    })
+    .sort((a, b) => {
+      const order: MemberPackageStatus[] = ["expiring", "active", "pending_activation", "pending_payment", "expired"];
+      const d = order.indexOf(a.status) - order.indexOf(b.status);
+      if (d) return d;
+      // Among usable packages show the one ending soonest; among lapsed ones the most recent.
+      const ea = a.expires ?? Infinity;
+      const eb = b.expires ?? Infinity;
+      return a.status === "expired" ? eb - ea : ea - eb;
+    });
+  const best = ranked[0];
+  if (!best) return { package_status: "none" as const, package_name: null, credits_remaining: null, credits_total: null, package_expires_at: null };
+  return {
+    package_status: best.status,
+    package_name: best.mp.package_name,
+    credits_total: best.mp.credits_total,
+    credits_remaining: best.mp.credits_total == null ? null : Math.max(0, best.mp.credits_total - best.mp.credits_used),
+    package_expires_at: best.mp.expires_at,
+  };
+}
+
 admin.get("/members", async (c) => {
+  if (c.req.query("summary") === "1") return c.json({ members: await memberSummaries(c.env.DB) });
   const search = c.req.query("search");
   const like = `%${search}%`;
   const query = search
@@ -652,6 +709,41 @@ admin.get("/members", async (c) => {
   const { results } = await query.all();
   return c.json({ members: results });
 });
+
+/** Full roster with package standing and last attendance, for the admin Members table. */
+async function memberSummaries(db: D1Database) {
+  const [users, pkgs, attended] = await Promise.all([
+    db.prepare(`SELECT ${MEMBER_LIST_COLUMNS} FROM users ORDER BY created_at DESC`).all<Record<string, unknown> & { id: number }>(),
+    db
+      .prepare(
+        `SELECT mp.user_id, p.name AS package_name, mp.status, mp.credits_total, mp.credits_used,
+                mp.activated_at, mp.expires_at, mp.purchased_at
+         FROM member_packages mp JOIN packages p ON p.id = mp.package_id
+         WHERE mp.status IN ('pending_payment', 'paid_not_activated', 'active', 'expired')`
+      )
+      .all<MemberPackageSummaryRow>(),
+    db
+      .prepare(
+        `SELECT b.user_id, MAX(cs.start_time) AS last_attended_at
+         FROM bookings b JOIN class_sessions cs ON cs.id = b.class_session_id
+         WHERE b.status = 'attended' GROUP BY b.user_id`
+      )
+      .all<{ user_id: number; last_attended_at: string }>(),
+  ]);
+  const byUser = new Map<number, MemberPackageSummaryRow[]>();
+  for (const mp of pkgs.results) {
+    const list = byUser.get(mp.user_id) ?? [];
+    list.push(mp);
+    byUser.set(mp.user_id, list);
+  }
+  const lastAttended = new Map(attended.results.map((r) => [r.user_id, r.last_attended_at]));
+  const now = Date.now();
+  return users.results.map((u) => ({
+    ...u,
+    ...summarisePackages(byUser.get(u.id) ?? [], now),
+    last_attended_at: lastAttended.get(u.id) ?? null,
+  }));
+}
 
 admin.post("/members", async (c) => {
   const body = await c.req.json<Record<string, unknown>>();

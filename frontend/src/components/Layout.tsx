@@ -1,4 +1,4 @@
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../lib/AuthContext";
 import { api } from "../lib/api";
 import { isInLiff } from "../lib/liff";
@@ -8,6 +8,8 @@ export function Layout() {
   const { user, loading, loginWithLine, logout, refresh } = useAuth();
   const { lang, setLang, t } = useLanguage();
   const inLiff = isInLiff();
+  // Admin screens hold wide tables; give them more of the screen than the member pages.
+  const wide = useLocation().pathname.startsWith("/admin");
 
   const tabs = [
     { to: "/", label: t("nav.schedule"), end: true },
@@ -75,7 +77,7 @@ export function Layout() {
           )}
         </nav>
       </header>
-      <main className="flex-1 max-w-4xl w-full mx-auto px-4 py-6">
+      <main className={`flex-1 ${wide ? "max-w-7xl" : "max-w-4xl"} w-full mx-auto px-4 py-6`}>
         <Outlet />
       </main>
       <footer className="text-center text-xs text-sage-400 py-6">

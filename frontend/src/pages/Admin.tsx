@@ -14,6 +14,8 @@ import {
   type PackageEligibilityRow,
   type MemberPackageRow,
   type MemberRow,
+  type MemberSummaryRow,
+  type MemberPackageStatus,
   type PackageCatalogRow,
   type ParsedScheduleSession,
   type PendingPaymentRow,
@@ -1482,12 +1484,6 @@ function memberToForm(m: MemberRow): typeof EMPTY_MEMBER_FORM {
   };
 }
 
-/** "Nok · Siriporn Chaiyo" — nickname and full name, whichever are on file. */
-function memberRealName(m: MemberRow): string {
-  const full = [m.first_name, m.last_name].filter(Boolean).join(" ");
-  return [m.nickname, full].filter(Boolean).join(" · ");
-}
-
 function MemberProfile({ member: m }: { member: MemberRow }) {
   const birth = m.birth_month
     ? `${MONTH_NAMES[m.birth_month - 1]}${m.birth_year ? ` ${m.birth_year}` : ""}`
@@ -1515,9 +1511,233 @@ function MemberProfile({ member: m }: { member: MemberRow }) {
   );
 }
 
+type MemberFilter = "all" | "active" | "expiring" | "pending_activation" | "no_package" | "new" | "walk_in";
+type MemberSortKey = "nickname" | "expires" | "attended";
+
+const NEW_MEMBER_DAYS = 30;
+
+const MEMBER_FILTERS: { key: MemberFilter; label: string; title?: string }[] = [
+  { key: "all", label: "All Members" },
+  { key: "active", label: "Active Package" },
+  { key: "expiring", label: "Expiring Soon", title: "Active package ending within 7 days" },
+  { key: "pending_activation", label: "Pending Activation", title: "Paid, but the package hasn't started yet" },
+  { key: "no_package", label: "No Active Package", title: "Never bought one, expired, used up, or awaiting payment" },
+  { key: "new", label: "New Members", title: `Joined in the last ${NEW_MEMBER_DAYS} days` },
+  { key: "walk_in", label: "Walk-in Members", title: "Added by an admin, no LINE login yet" },
+];
+
+const PACKAGE_STATUS_STYLE: Record<MemberPackageStatus, { label: string; className: string }> = {
+  active: { label: "Active", className: "text-emerald-700" },
+  expiring: { label: "Expiring soon", className: "text-orange-600 font-medium" },
+  pending_activation: { label: "Pending activation", className: "text-sky-700" },
+  pending_payment: { label: "Awaiting payment", className: "text-amber-700" },
+  expired: { label: "Expired / used up", className: "text-red-600" },
+  none: { label: "No package", className: "text-sage-400" },
+};
+
+function parseServerTime(v: string): number {
+  return Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : v.replace(" ", "T") + "Z");
+}
+
+function memberMatchesFilter(m: MemberSummaryRow, f: MemberFilter): boolean {
+  switch (f) {
+    case "all":
+      return true;
+    case "active":
+      return m.package_status === "active" || m.package_status === "expiring";
+    case "expiring":
+      return m.package_status === "expiring";
+    case "pending_activation":
+      return m.package_status === "pending_activation";
+    case "no_package":
+      return m.package_status === "none" || m.package_status === "expired" || m.package_status === "pending_payment";
+    case "new":
+      return Date.now() - parseServerTime(m.created_at) <= NEW_MEMBER_DAYS * 24 * 60 * 60 * 1000;
+    case "walk_in":
+      return !m.line_user_id;
+  }
+}
+
+function filterMembers(items: MemberSummaryRow[], f: MemberFilter, search: string): MemberSummaryRow[] {
+  const q = search.trim().toLowerCase();
+  const qDigits = q.replace(/\D/g, "");
+  return items.filter((m) => {
+    if (!memberMatchesFilter(m, f)) return false;
+    if (!q) return true;
+    const text = [m.display_name, m.nickname, m.first_name, m.last_name, [m.first_name, m.last_name].filter(Boolean).join(" ")]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return text.includes(q) || (qDigits.length >= 3 && (m.phone ?? "").replace(/\D/g, "").includes(qDigits));
+  });
+}
+
+function memberSortName(m: MemberSummaryRow): string {
+  return (m.nickname || m.first_name || m.display_name).toLowerCase();
+}
+
+/** Members without a date always sort to the bottom, whichever direction. */
+function sortMembers(rows: MemberSummaryRow[], sort: { key: MemberSortKey; dir: 1 | -1 }): MemberSummaryRow[] {
+  const dateOf = (m: MemberSummaryRow) => {
+    const v = sort.key === "expires" ? m.package_expires_at : m.last_attended_at;
+    return v ? parseServerTime(v) : null;
+  };
+  return [...rows].sort((a, b) => {
+    if (sort.key === "nickname") return memberSortName(a).localeCompare(memberSortName(b)) * sort.dir;
+    const da = dateOf(a);
+    const db = dateOf(b);
+    if (da == null || db == null) return da == null && db == null ? memberSortName(a).localeCompare(memberSortName(b)) : da == null ? 1 : -1;
+    return (da - db) * sort.dir;
+  });
+}
+
+function MemberListToolbar({
+  items,
+  filter,
+  onFilter,
+  search,
+  onSearch,
+  addOpen,
+  onToggleAdd,
+}: {
+  items: MemberSummaryRow[];
+  filter: MemberFilter;
+  onFilter: (f: MemberFilter) => void;
+  search: string;
+  onSearch: (s: string) => void;
+  addOpen: boolean;
+  onToggleAdd: () => void;
+}) {
+  return (
+    <div className="mb-3 space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          placeholder="Search by name, nickname or phone…"
+          value={search}
+          onChange={(e) => onSearch(e.target.value)}
+          className="flex-1 min-w-[14rem] max-w-md border border-sage-200 rounded-md px-2 py-1"
+        />
+        <button
+          onClick={onToggleAdd}
+          className={`ml-auto px-3 py-1 rounded-md text-sm ${addOpen ? "bg-sage-100 text-sage-700" : "bg-sage-500 text-white"}`}
+        >
+          + Add Walk-in Member
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {MEMBER_FILTERS.map((f) => {
+          const count = items.filter((m) => memberMatchesFilter(m, f.key)).length;
+          const on = filter === f.key;
+          return (
+            <button
+              key={f.key}
+              title={f.title}
+              onClick={() => onFilter(f.key)}
+              className={`px-2.5 py-1 rounded-full text-xs border ${on ? "bg-sage-500 text-white border-sage-500" : "bg-white text-sage-700 border-sage-200 hover:border-sage-400"}`}
+            >
+              {f.label} <span className={on ? "text-sage-100" : "text-sage-400"}>({count})</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function MemberTable({
+  rows,
+  sort,
+  onSort,
+  onOpen,
+}: {
+  rows: MemberSummaryRow[];
+  sort: { key: MemberSortKey; dir: 1 | -1 };
+  onSort: (s: { key: MemberSortKey; dir: 1 | -1 }) => void;
+  onOpen: (id: number) => void;
+}) {
+  function header(label: string, key?: MemberSortKey) {
+    if (!key) return <th className="px-2 py-1.5 font-medium">{label}</th>;
+    const on = sort.key === key;
+    return (
+      <th className="px-2 py-1.5 font-medium">
+        <button
+          onClick={() => onSort({ key, dir: on ? (sort.dir === 1 ? -1 : 1) : key === "nickname" ? 1 : -1 })}
+          className={`inline-flex items-center gap-0.5 hover:text-sage-800 ${on ? "text-sage-800" : ""}`}
+        >
+          {label}
+          <span className="text-[10px]">{on ? (sort.dir === 1 ? "▲" : "▼") : "↕"}</span>
+        </button>
+      </th>
+    );
+  }
+  return (
+    <div className="overflow-x-auto bg-white border border-sage-200 rounded-lg">
+      <table className="w-full text-sm">
+        <thead className="bg-sage-50 text-left text-xs text-sage-500 whitespace-nowrap">
+          <tr>
+            {header("Nickname", "nickname")}
+            {header("Full Name")}
+            {header("LINE Name")}
+            {header("Phone")}
+            {header("Active Package")}
+            {header("Credits Left")}
+            {header("Expires", "expires")}
+            {header("Package Status")}
+            {header("Last Attended", "attended")}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((m) => {
+            const st = PACKAGE_STATUS_STYLE[m.package_status];
+            const hasPkg = m.package_status !== "none";
+            const fullName = [m.first_name, m.last_name].filter(Boolean).join(" ");
+            return (
+              <tr
+                key={m.id}
+                onClick={() => onOpen(m.id)}
+                className="border-t border-sage-100 hover:bg-sage-50 cursor-pointer whitespace-nowrap"
+              >
+                <td className="px-2 py-1.5 font-medium">{m.nickname || <span className="text-sage-300">—</span>}</td>
+                <td className="px-2 py-1.5">{fullName || <span className="text-sage-300">—</span>}</td>
+                <td className="px-2 py-1.5 text-sage-600">
+                  {m.line_user_id ? m.display_name : <span className="text-amber-600 text-xs">walk-in{m.display_name ? ` · ${m.display_name}` : ""}</span>}
+                </td>
+                <td className="px-2 py-1.5 text-sage-600">{m.phone || <span className="text-sage-300">—</span>}</td>
+                <td className="px-2 py-1.5 max-w-[14rem] truncate" title={m.package_name ?? undefined}>
+                  {m.package_name ?? <span className="text-sage-300">—</span>}
+                </td>
+                <td className="px-2 py-1.5">
+                  {!hasPkg ? <span className="text-sage-300">—</span> : m.credits_total == null ? "Unlimited" : `${m.credits_remaining} / ${m.credits_total}`}
+                </td>
+                <td className={`px-2 py-1.5 ${m.package_status === "expiring" ? st.className : ""}`}>
+                  {m.package_expires_at ? formatDate(m.package_expires_at) : <span className="text-sage-300">—</span>}
+                </td>
+                <td className={`px-2 py-1.5 ${st.className}`}>{st.label}</td>
+                <td className="px-2 py-1.5 text-sage-600">
+                  {m.last_attended_at ? formatDate(m.last_attended_at) : <span className="text-sage-300">—</span>}
+                </td>
+              </tr>
+            );
+          })}
+          {rows.length === 0 && (
+            <tr>
+              <td colSpan={9} className="px-2 py-6 text-center text-sage-400">
+                No members match.
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function MembersTab() {
-  const [items, setItems] = useState<MemberRow[]>([]);
+  const [items, setItems] = useState<MemberSummaryRow[]>([]);
   const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<MemberFilter>("all");
+  const [sort, setSort] = useState<{ key: MemberSortKey; dir: 1 | -1 }>({ key: "nickname", dir: 1 });
+  const [addOpen, setAddOpen] = useState(false);
   const [detail, setDetail] = useState<MemberDetail | null>(null);
   const [form, setForm] = useState({ displayName: "", phone: "" });
   const [packages, setPackages] = useState<PackageCatalogRow[]>([]);
@@ -1677,9 +1897,9 @@ function MembersTab() {
   }
 
   function load() {
-    adminApi.listMembers(search || undefined).then((r) => setItems(r.members));
+    adminApi.listMemberSummaries().then((r) => setItems(r.members));
   }
-  useEffect(load, [search]);
+  useEffect(load, []);
   useEffect(() => {
     adminApi.listPackageCatalog().then((r) => setPackages(r.packages));
   }, []);
@@ -1688,6 +1908,7 @@ function MembersTab() {
     e.preventDefault();
     await adminApi.createMember(form);
     setForm({ displayName: "", phone: "" });
+    setAddOpen(false);
     load();
   }
 
@@ -1766,10 +1987,23 @@ function MembersTab() {
 
   return (
     <div>
-      <div className="max-w-xl">
-        <form onSubmit={(e) => void submit(e)} className="flex flex-wrap gap-2 mb-3 bg-white p-3 rounded-lg border border-sage-200">
+      <MemberListToolbar
+        items={items}
+        filter={filter}
+        onFilter={setFilter}
+        search={search}
+        onSearch={setSearch}
+        addOpen={addOpen}
+        onToggleAdd={() => setAddOpen((o) => !o)}
+      />
+      {addOpen && (
+        <form
+          onSubmit={(e) => void submit(e)}
+          className="flex flex-wrap items-center gap-2 mb-3 bg-white p-3 rounded-lg border border-sage-200 max-w-2xl"
+        >
           <input
             required
+            autoFocus
             placeholder="Full name"
             value={form.displayName}
             onChange={(e) => setForm({ ...form, displayName: e.target.value })}
@@ -1782,29 +2016,12 @@ function MembersTab() {
             className="border border-sage-200 rounded-md px-2 py-1"
           />
           <button className="bg-sage-500 text-white px-3 py-1 rounded-md">Add walk-in member</button>
+          <button type="button" onClick={() => setAddOpen(false)} className="text-sm text-sage-600 underline">
+            Cancel
+          </button>
         </form>
-        <input
-          placeholder="Search by name, nickname or phone…"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="w-full border border-sage-200 rounded-md px-2 py-1 mb-2"
-        />
-        <ul className="space-y-1">
-          {items.map((m) => (
-            <li key={m.id}>
-              <button
-                onClick={() => void openDetail(m.id)}
-                className="w-full text-left bg-white border border-sage-200 rounded-md p-2 hover:border-sage-400"
-              >
-                <span className="font-medium">{m.display_name}</span>{" "}
-                {memberRealName(m) && <span className="text-sage-600 text-sm">({memberRealName(m)})</span>}{" "}
-                <span className="text-sage-400 text-sm">{m.phone ?? "no phone"}</span>
-                {!m.line_user_id && <span className="ml-2 text-xs text-amber-600">walk-in</span>}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </div>
+      )}
+      <MemberTable rows={sortMembers(filterMembers(items, filter, search), sort)} sort={sort} onSort={setSort} onOpen={(id) => void openDetail(id)} />
 
       {detail && (
         <div className="fixed inset-0 z-50 bg-white overflow-y-auto">

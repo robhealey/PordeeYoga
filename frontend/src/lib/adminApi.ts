@@ -150,6 +150,18 @@ export interface MemberRow {
   created_at: string;
 }
 
+/** Where a member stands package-wise in the admin member list. */
+export type MemberPackageStatus = "active" | "expiring" | "pending_activation" | "pending_payment" | "expired" | "none";
+
+export interface MemberSummaryRow extends MemberRow {
+  package_status: MemberPackageStatus;
+  package_name: string | null;
+  credits_total: number | null; // null = unlimited (or no package)
+  credits_remaining: number | null;
+  package_expires_at: string | null;
+  last_attended_at: string | null;
+}
+
 export interface MemberDetail {
   member: MemberRow;
   memberPackages: MemberPackageRow[];
@@ -363,6 +375,7 @@ export const adminApi = {
 
   listMembers: (search?: string) =>
     request<{ members: MemberRow[] }>(`/members${search ? `?search=${encodeURIComponent(search)}` : ""}`),
+  listMemberSummaries: () => request<{ members: MemberSummaryRow[] }>("/members?summary=1"),
   getMember: (id: number) => request<MemberDetail>(`/members/${id}`),
   createMember: (body: { displayName: string; phone?: string; notes?: string }) =>
     request<{ member: MemberRow }>("/members", { method: "POST", body: JSON.stringify(body) }),
