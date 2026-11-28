@@ -450,7 +450,7 @@ admin.post("/class-sessions/:id/cancel", async (c) => {
 admin.get("/class-sessions/:id/bookings", async (c) => {
   const id = Number(c.req.param("id"));
   const { results } = await c.env.DB.prepare(
-    `SELECT b.*, u.display_name AS user_name, u.phone, p.name AS package_name, ab.display_name AS added_by_name
+    `SELECT b.*, COALESCE(NULLIF(TRIM(u.nickname), ''), u.display_name) AS user_name, u.phone, p.name AS package_name, ab.display_name AS added_by_name
      FROM bookings b JOIN users u ON u.id = b.user_id
      LEFT JOIN users ab ON ab.id = b.added_by_user_id
      LEFT JOIN member_packages mp ON mp.id = b.member_package_id
@@ -488,13 +488,13 @@ admin.get("/day-summary", async (c) => {
   const ids = sessions.map((s) => s.id);
   const { results: bookingRows } = await c.env.DB.prepare(
     `SELECT b.id, b.class_session_id, b.status, b.created_at, b.added_retroactively,
-            u.display_name AS user_name, u.phone, p.name AS package_name, ab.display_name AS added_by_name
+            COALESCE(NULLIF(TRIM(u.nickname), ''), u.display_name) AS user_name, u.phone, p.name AS package_name, ab.display_name AS added_by_name
      FROM bookings b JOIN users u ON u.id = b.user_id
      LEFT JOIN users ab ON ab.id = b.added_by_user_id
      LEFT JOIN member_packages mp ON mp.id = b.member_package_id
      LEFT JOIN packages p ON p.id = mp.package_id
      WHERE b.class_session_id IN (${ids.map(() => "?").join(",")})
-     ORDER BY u.display_name COLLATE NOCASE ASC`
+     ORDER BY user_name COLLATE NOCASE ASC`
   )
     .bind(...ids)
     .all<{ class_session_id: number }>();
@@ -1508,7 +1508,7 @@ admin.patch("/settings", async (c) => {
 admin.get("/bookings", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT b.id, b.status, b.created_at, b.added_retroactively, ab.display_name AS added_by_name,
-            u.display_name AS user_name, ct.name AS class_name, cs.start_time
+            COALESCE(NULLIF(TRIM(u.nickname), ''), u.display_name) AS user_name, ct.name AS class_name, cs.start_time
      FROM bookings b
      JOIN users u ON u.id = b.user_id
      LEFT JOIN users ab ON ab.id = b.added_by_user_id

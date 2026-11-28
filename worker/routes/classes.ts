@@ -51,7 +51,7 @@ classes.get("/:id/attendees", requireUser, async (c) => {
 
   const me = c.get("user")!;
   const { results } = await c.env.DB.prepare(
-    `SELECT u.id AS user_id, u.display_name, b.member_package_id, mp.note
+    `SELECT u.id AS user_id, COALESCE(NULLIF(TRIM(u.nickname), ''), u.display_name) AS display_name, b.member_package_id, mp.note
      FROM bookings b JOIN users u ON u.id = b.user_id
      LEFT JOIN member_packages mp ON mp.id = b.member_package_id
      WHERE b.class_session_id = ? AND b.status IN ('confirmed', 'attended') ORDER BY b.created_at ASC`
