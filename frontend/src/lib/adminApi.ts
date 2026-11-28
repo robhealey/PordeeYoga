@@ -347,10 +347,10 @@ export const adminApi = {
       method: "POST",
       body: JSON.stringify({ confirm: "DELETE" }),
     }),
-  cancelSession: (id: number, reason?: string) =>
+  cancelSession: (id: number, reason?: string, notify = true) =>
     request<{ refundedCount: number }>(`/class-sessions/${id}/cancel`, {
       method: "POST",
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ reason, notify }),
     }),
   openSessionManually: (id: number) =>
     request<{ session: SessionRow }>(`/class-sessions/${id}/open-manually`, { method: "POST" }),

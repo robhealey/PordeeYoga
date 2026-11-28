@@ -502,8 +502,9 @@ export async function adminRemoveBooking(
  * package-backed bookings count toward the studio's 2-cancellation expiry-extension trigger. */
 export async function studioCancel(
   env: Env,
-  params: { classSessionId: number; adminUserId: number; reason?: string }
+  params: { classSessionId: number; adminUserId: number; reason?: string; notify?: boolean }
 ): Promise<BookingResult<{ refundedCount: number }>> {
+  const notify = params.notify !== false;
   const session = await getSessionById(env, params.classSessionId);
   if (!session) return { ok: false, status: 404, error: "Class not found" };
   if (session.status === "cancelled_by_studio") return { ok: true, data: { refundedCount: 0 } };
@@ -545,7 +546,7 @@ export async function studioCancel(
     const user = await env.DB.prepare("SELECT line_user_id FROM users WHERE id = ?")
       .bind(booking.user_id)
       .first<{ line_user_id: string | null }>();
-    if (user?.line_user_id) {
+    if (notify && user?.line_user_id) {
       await pushLineMessage(
         env,
         user.line_user_id,
@@ -566,7 +567,7 @@ export async function studioCancel(
     .bind(params.classSessionId)
     .run();
 
-  if (session.instructor_id) {
+  if (notify && session.instructor_id) {
     const instructor = await env.DB.prepare(
       "SELECT u.line_user_id FROM instructors i JOIN users u ON u.id = i.user_id WHERE i.id = ?"
     )

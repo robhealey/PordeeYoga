@@ -515,8 +515,8 @@ function SessionsTab() {
     load();
   }
 
-  async function cancel(id: number, reason?: string) {
-    await adminApi.cancelSession(id, reason);
+  async function cancel(id: number, reason: string | undefined, notify: boolean) {
+    await adminApi.cancelSession(id, reason, notify);
     load();
   }
 
@@ -822,11 +822,12 @@ function SessionsTab() {
           title="Cancellation reason (optional)"
           placeholder="Reason"
           submitLabel="Cancel session"
+          checkbox={{ label: "Send LINE notification to booked members and instructor", defaultChecked: true }}
           onClose={() => setCancelTargetId(null)}
-          onSubmit={(value) => {
+          onSubmit={(value, notify) => {
             const id = cancelTargetId;
             setCancelTargetId(null);
-            void cancel(id, value.trim() || undefined);
+            void cancel(id, value.trim() || undefined, notify);
           }}
         />
       )}

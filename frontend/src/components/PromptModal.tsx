@@ -6,7 +6,9 @@ interface PromptModalProps {
   placeholder?: string;
   submitLabel?: string;
   required?: boolean;
-  onSubmit: (value: string) => void;
+  /** Optional checkbox shown under the input; its state is passed to onSubmit. */
+  checkbox?: { label: string; defaultChecked?: boolean };
+  onSubmit: (value: string, checked: boolean) => void;
   onClose: () => void;
 }
 
@@ -17,14 +19,16 @@ export function PromptModal({
   placeholder,
   submitLabel = "Save",
   required = false,
+  checkbox,
   onSubmit,
   onClose,
 }: PromptModalProps) {
   const [value, setValue] = useState("");
+  const [checked, setChecked] = useState(checkbox?.defaultChecked ?? false);
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    onSubmit(value);
+    onSubmit(value, checked);
   }
 
   return (
@@ -44,6 +48,12 @@ export function PromptModal({
           onChange={(e) => setValue(e.target.value)}
           className="w-full border border-sage-200 rounded-md px-3 py-2 text-sm mb-4"
         />
+        {checkbox && (
+          <label className="flex items-center gap-2 text-sm text-sage-700 mb-4">
+            <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
+            {checkbox.label}
+          </label>
+        )}
         <div className="flex justify-end gap-2">
           <button type="button" onClick={onClose} className="px-3 py-1.5 text-sm text-sage-500 hover:underline">
             Cancel

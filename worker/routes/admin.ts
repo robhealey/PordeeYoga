@@ -440,9 +440,9 @@ admin.post("/class-sessions/:id/open-manually", async (c) => {
 /** Section 12: studio cancels a class; every confirmed booking is auto-refunded. */
 admin.post("/class-sessions/:id/cancel", async (c) => {
   const id = Number(c.req.param("id"));
-  const body = await c.req.json<{ reason?: string }>().catch((): { reason?: string } => ({}));
+  const body = await c.req.json<{ reason?: string; notify?: boolean }>().catch((): { reason?: string; notify?: boolean } => ({}));
   const user = c.get("user")!;
-  const result = await studioCancel(c.env, { classSessionId: id, adminUserId: user.id, reason: body.reason });
+  const result = await studioCancel(c.env, { classSessionId: id, adminUserId: user.id, reason: body.reason, notify: body.notify });
   if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 404);
   return c.json(result.data);
 });
