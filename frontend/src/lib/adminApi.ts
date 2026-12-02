@@ -210,6 +210,7 @@ export interface PackageCatalogRow {
   one_time_per_person: number;
   active: number;
   sort_order: number;
+  sale_starts_at: string | null; // UTC ISO
   sale_ends_at: string | null; // UTC ISO
   requires_package_ids: string | null; // JSON array; members-only package
 }

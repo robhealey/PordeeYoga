@@ -976,7 +976,7 @@ admin.get("/packages", async (c) => {
 });
 
 /** Admin enters the sale deadline as Thailand wall-clock time ("YYYY-MM-DDTHH:mm", GMT+7). */
-function parseSaleEndsAt(v: unknown): { ok: true; value: string | null } | { ok: false } {
+function parseBangkokDateTime(v: unknown): { ok: true; value: string | null } | { ok: false } {
   if (v == null || v === "") return { ok: true, value: null };
   if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v)) return { ok: false };
   const d = new Date(`${v}:00+07:00`);
@@ -993,16 +993,21 @@ function parseRequiresPackageIds(v: unknown): { ok: true; value: string | null }
 admin.post("/packages", async (c) => {
   const body = await c.req.json<Record<string, unknown>>();
   if (!body.name || body.priceCents == null) return c.json({ error: "name and priceCents are required" }, 400);
-  const saleEndsAt = parseSaleEndsAt(body.saleEndsAt);
+  const saleEndsAt = parseBangkokDateTime(body.saleEndsAt);
   if (!saleEndsAt.ok) return c.json({ error: "saleEndsAt must be YYYY-MM-DDTHH:mm (Thailand time)" }, 400);
+  const saleStartsAt = parseBangkokDateTime(body.saleStartsAt);
+  if (!saleStartsAt.ok) return c.json({ error: "saleStartsAt must be YYYY-MM-DDTHH:mm (Thailand time)" }, 400);
+  if (saleStartsAt.value && saleEndsAt.value && saleStartsAt.value >= saleEndsAt.value) {
+    return c.json({ error: "Sale end must be after sale start" }, 400);
+  }
   const requires = parseRequiresPackageIds(body.requiresPackageIds);
   if (!requires.ok) return c.json({ error: "requiresPackageIds must be a list of package ids" }, 400);
   const row = await c.env.DB.prepare(
     `INSERT INTO packages
        (name, price_cents, currency, credits, validity_value, validity_unit, eligible_class_type_ids,
         eligible_days, max_bookings_per_day, renewable, shared, one_time_per_person, active, sort_order, sale_ends_at,
-        requires_package_ids)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
+        requires_package_ids, sale_starts_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
   )
     .bind(
       body.name,
@@ -1020,7 +1025,8 @@ admin.post("/packages", async (c) => {
       body.active === false ? 0 : 1,
       body.sortOrder ?? 0,
       saleEndsAt.value,
-      requires.value
+      requires.value,
+      saleStartsAt.value
     )
     .first();
   return c.json({ package: row }, 201);
@@ -1060,10 +1066,16 @@ admin.patch("/packages/:id", async (c) => {
     values.push(body.eligibleDays ? JSON.stringify(body.eligibleDays) : null);
   }
   if ("saleEndsAt" in body) {
-    const saleEndsAt = parseSaleEndsAt(body.saleEndsAt);
+    const saleEndsAt = parseBangkokDateTime(body.saleEndsAt);
     if (!saleEndsAt.ok) return c.json({ error: "saleEndsAt must be YYYY-MM-DDTHH:mm (Thailand time)" }, 400);
     sets.push("sale_ends_at = ?");
     values.push(saleEndsAt.value);
+  }
+  if ("saleStartsAt" in body) {
+    const saleStartsAt = parseBangkokDateTime(body.saleStartsAt);
+    if (!saleStartsAt.ok) return c.json({ error: "saleStartsAt must be YYYY-MM-DDTHH:mm (Thailand time)" }, 400);
+    sets.push("sale_starts_at = ?");
+    values.push(saleStartsAt.value);
   }
   if ("requiresPackageIds" in body) {
     const requires = parseRequiresPackageIds(body.requiresPackageIds);

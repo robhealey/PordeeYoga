@@ -16,15 +16,21 @@ export interface PackageRow {
   shared: number;
   one_time_per_person: number;
   active: number;
+  sale_starts_at: string | null; // UTC ISO; hidden and not purchasable before this
   sale_ends_at: string | null; // UTC ISO; no new purchases after this
   deleted_at: string | null; // soft-deleted from the catalog
   requires_package_ids: string | null; // JSON array; members-only package (see packageEligibility.ts)
 }
 
-/** Whether new purchases are allowed. Inactive, soft-deleted or past-deadline packages stay usable
- * for members who already own them; only buying is blocked. */
+/** Whether new purchases are allowed. Inactive, soft-deleted, not-yet-on-sale or past-deadline
+ * packages stay usable for members who already own them; only buying is blocked. */
 export function isPurchasable(pkg: PackageRow, now = new Date()): boolean {
-  return !!pkg.active && !pkg.deleted_at && (!pkg.sale_ends_at || new Date(pkg.sale_ends_at) > now);
+  return (
+    !!pkg.active &&
+    !pkg.deleted_at &&
+    (!pkg.sale_starts_at || new Date(pkg.sale_starts_at) <= now) &&
+    (!pkg.sale_ends_at || new Date(pkg.sale_ends_at) > now)
+  );
 }
 
 export interface MemberPackageRow {
@@ -80,7 +86,9 @@ export async function assignPackageNumber(env: Env, memberPackageId: number): Pr
 export async function listActivePackages(env: Env): Promise<PackageRow[]> {
   const { results } = await env.DB.prepare(
     `SELECT * FROM packages
-     WHERE active = 1 AND deleted_at IS NULL AND (sale_ends_at IS NULL OR sale_ends_at > ?)
+     WHERE active = 1 AND deleted_at IS NULL
+       AND (sale_starts_at IS NULL OR sale_starts_at <= ?1)
+       AND (sale_ends_at IS NULL OR sale_ends_at > ?1)
      ORDER BY sort_order ASC`
   )
     .bind(new Date().toISOString())

@@ -260,7 +260,6 @@ function ClassTypesTab() {
               <th className="p-2">Min members</th>
               <th className="p-2">Level</th>
               <th className="p-2">Active</th>
-              <th className="p-2">Sale ends</th>
               <th className="p-2" />
             </tr>
           </thead>
@@ -2920,6 +2919,7 @@ const EMPTY_PACKAGE_FORM = {
   shared: false,
   oneTimePerPerson: false,
   sortOrder: "0",
+  saleStartsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = on sale immediately
   saleEndsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = no deadline
   requiresPackageIds: [] as number[], // members-only: holders of these can buy until their package expires
 };
@@ -2945,6 +2945,7 @@ function packageToForm(p: PackageCatalogRow): typeof EMPTY_PACKAGE_FORM {
     shared: !!p.shared,
     oneTimePerPerson: !!p.one_time_per_person,
     sortOrder: String(p.sort_order ?? 0),
+    saleStartsAt: p.sale_starts_at ? toBangkokInput(p.sale_starts_at) : "",
     saleEndsAt: p.sale_ends_at ? toBangkokInput(p.sale_ends_at) : "",
     requiresPackageIds: p.requires_package_ids ? (JSON.parse(p.requires_package_ids) as number[]) : [],
   };
@@ -3004,6 +3005,10 @@ function PackageCatalogTab() {
       setError("Name and a valid price are required");
       return;
     }
+    if (form.saleStartsAt && form.saleEndsAt && form.saleStartsAt >= form.saleEndsAt) {
+      setError("Sale end must be after sale start");
+      return;
+    }
     const body = {
       name: form.name.trim(),
       priceCents: Math.round(price * 100),
@@ -3017,6 +3022,7 @@ function PackageCatalogTab() {
       shared: form.shared ? 1 : 0,
       oneTimePerPerson: form.oneTimePerPerson ? 1 : 0,
       sortOrder: optionalInt(form.sortOrder) ?? 0,
+      saleStartsAt: form.saleStartsAt || null,
       saleEndsAt: form.saleEndsAt || null,
       requiresPackageIds: form.requiresPackageIds,
     };
@@ -3074,6 +3080,17 @@ function PackageCatalogTab() {
             <label className="text-xs text-sage-500">
               Sort order
               <input type="number" value={form.sortOrder} onChange={(e) => setForm({ ...form, sortOrder: e.target.value })} className={`${input} w-20`} />
+            </label>
+            <label className="text-xs text-sage-500">
+              Sale starts (Thailand time)
+              <span className="flex gap-1 items-center">
+                <input type="datetime-local" value={form.saleStartsAt} onChange={(e) => setForm({ ...form, saleStartsAt: e.target.value })} className={input} />
+                {form.saleStartsAt && (
+                  <button type="button" onClick={() => setForm({ ...form, saleStartsAt: "" })} className="text-sage-600 underline">
+                    clear
+                  </button>
+                )}
+              </span>
             </label>
             <label className="text-xs text-sage-500">
               Sale ends (Thailand time)
@@ -3194,6 +3211,7 @@ function PackageCatalogTab() {
               <th className="p-2">Renewable</th>
               <th className="p-2">Shared</th>
               <th className="p-2">Active</th>
+              <th className="p-2">Sale</th>
               <th className="p-2" />
             </tr>
           </thead>
@@ -3213,12 +3231,17 @@ function PackageCatalogTab() {
                 <td className="p-2">{p.shared ? "Yes" : "No"}</td>
                 <td className="p-2">{p.active ? "Yes" : "No"}</td>
                 <td className="p-2 whitespace-nowrap">
+                  {p.sale_starts_at && new Date(p.sale_starts_at) > new Date() && (
+                    <span className="block text-amber-700">
+                      starts {formatDateTime(p.sale_starts_at, { timeZone: STUDIO_TZ })}
+                    </span>
+                  )}
                   {p.sale_ends_at ? (
                     <span className={new Date(p.sale_ends_at) <= new Date() ? "text-sage-400" : ""}>
                       {formatDateTime(p.sale_ends_at, { timeZone: STUDIO_TZ })}
                       {new Date(p.sale_ends_at) <= new Date() && " · ended"}
                     </span>
-                  ) : (
+                  ) : p.sale_starts_at && new Date(p.sale_starts_at) > new Date() ? null : (
                     "—"
                   )}
                 </td>

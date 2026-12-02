@@ -85,6 +85,9 @@ packages.post("/purchase", requireUser, async (c) => {
 
   const pkg = await getPackage(c.env, body.packageId);
   if (!pkg || pkg.deleted_at) return c.json({ error: "Package not found" }, 404);
+  if (pkg.sale_starts_at && new Date(pkg.sale_starts_at) > new Date() && pkg.active) {
+    return c.json({ error: "This package isn't on sale yet" }, 409);
+  }
   if (!isPurchasable(pkg)) return c.json({ error: "This package is no longer available for purchase" }, 410);
   if (!(await purchaseEligibility(c.env, pkg, user.id)).eligible) {
     return c.json(
