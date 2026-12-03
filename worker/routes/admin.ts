@@ -990,6 +990,13 @@ function parseRequiresPackageIds(v: unknown): { ok: true; value: string | null }
   return { ok: true, value: v.length ? JSON.stringify([...new Set(v)]) : null };
 }
 
+/** Max purchases per member: a positive whole number, or empty/null for no limit. */
+function parseMaxPerMember(v: unknown): { ok: true; value: number | null } | { ok: false } {
+  if (v == null || v === "") return { ok: true, value: null };
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? { ok: true, value: n } : { ok: false };
+}
+
 admin.post("/packages", async (c) => {
   const body = await c.req.json<Record<string, unknown>>();
   if (!body.name || body.priceCents == null) return c.json({ error: "name and priceCents are required" }, 400);
@@ -1002,12 +1009,14 @@ admin.post("/packages", async (c) => {
   }
   const requires = parseRequiresPackageIds(body.requiresPackageIds);
   if (!requires.ok) return c.json({ error: "requiresPackageIds must be a list of package ids" }, 400);
+  const maxPerMember = parseMaxPerMember(body.maxPerMember);
+  if (!maxPerMember.ok) return c.json({ error: "maxPerMember must be a whole number of 1 or more" }, 400);
   const row = await c.env.DB.prepare(
     `INSERT INTO packages
        (name, price_cents, currency, credits, validity_value, validity_unit, eligible_class_type_ids,
         eligible_days, max_bookings_per_day, renewable, shared, one_time_per_person, active, sort_order, sale_ends_at,
-        requires_package_ids, sale_starts_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
+        requires_package_ids, sale_starts_at, max_per_member)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
   )
     .bind(
       body.name,
@@ -1026,7 +1035,8 @@ admin.post("/packages", async (c) => {
       body.sortOrder ?? 0,
       saleEndsAt.value,
       requires.value,
-      saleStartsAt.value
+      saleStartsAt.value,
+      maxPerMember.value
     )
     .first();
   return c.json({ package: row }, 201);
@@ -1082,6 +1092,12 @@ admin.patch("/packages/:id", async (c) => {
     if (!requires.ok) return c.json({ error: "requiresPackageIds must be a list of package ids" }, 400);
     sets.push("requires_package_ids = ?");
     values.push(requires.value);
+  }
+  if ("maxPerMember" in body) {
+    const maxPerMember = parseMaxPerMember(body.maxPerMember);
+    if (!maxPerMember.ok) return c.json({ error: "maxPerMember must be a whole number of 1 or more" }, 400);
+    sets.push("max_per_member = ?");
+    values.push(maxPerMember.value);
   }
   if (sets.length === 0) return c.json({ error: "No fields to update" }, 400);
   values.push(id);

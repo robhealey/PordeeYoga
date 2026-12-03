@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { AppEnv } from "../types.ts";
 import { attachUser, requireUser } from "../middleware/auth.ts";
 import {
+  countMemberPurchases,
   createPendingMemberPackage,
   getPackage,
   hasUsedOneTimePackage,
@@ -31,9 +32,11 @@ packages.get("/", async (c) => {
   // Members-only packages (e.g. 1 Month (Renewal)) are hidden from anyone not currently eligible.
   const visible = await Promise.all(
     rows.map(async (pkg) => {
-      if (!isMembersOnly(pkg)) return { ...pkg, members_only: false, buy_by: null };
+      // How many this member has bought, only needed for packages with a per-member limit.
+      const purchased_count = pkg.max_per_member && userId != null ? await countMemberPurchases(c.env, userId, pkg.id) : 0;
+      if (!isMembersOnly(pkg)) return { ...pkg, members_only: false, buy_by: null, purchased_count };
       const e = await purchaseEligibility(c.env, pkg, userId);
-      return e.eligible ? { ...pkg, members_only: true, buy_by: e.deadline } : null;
+      return e.eligible ? { ...pkg, members_only: true, buy_by: e.deadline, purchased_count } : null;
     })
   );
   return c.json({ packages: visible.filter((p) => p != null) });
@@ -93,6 +96,24 @@ packages.post("/purchase", requireUser, async (c) => {
     return c.json(
       { error: `${pkg.name} is only available to current members, on or before their package's expiry date` },
       403
+    );
+  }
+
+  if (pkg.max_per_member && (await countMemberPurchases(c.env, user.id, pkg.id)) >= pkg.max_per_member) {
+    // An unpaid checkout for it still counts until it's paid or lapses: send them back to finish it
+    // rather than refusing outright.
+    const unpaid = await c.env.DB.prepare(
+      `SELECT * FROM member_packages
+       WHERE user_id = ? AND package_id = ? AND status = 'pending_payment'
+         AND combined_from_member_package_id IS ?
+       ORDER BY purchased_at DESC LIMIT 1`
+    )
+      .bind(user.id, pkg.id, body.renewOldMemberPackageId ?? null)
+      .first();
+    if (unpaid) return c.json({ memberPackage: unpaid }, 200);
+    return c.json(
+      { error: `${pkg.name} is limited to ${pkg.max_per_member} per member, and you've already bought ${pkg.max_per_member === 1 ? "it" : pkg.max_per_member}` },
+      409
     );
   }
 

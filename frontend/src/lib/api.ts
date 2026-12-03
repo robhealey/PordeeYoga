@@ -178,6 +178,8 @@ export interface PackageCatalogItem {
   renewable: number;
   shared: number;
   one_time_per_person: number;
+  max_per_member: number | null; // purchases allowed per member; null = no limit
+  purchased_count: number; // this member's purchases of it (not cancelled), when it has a limit
   active: number;
   sale_ends_at: string | null; // UTC ISO; promo stops selling after this
   members_only: boolean; // only current holders of certain packages can see/buy it

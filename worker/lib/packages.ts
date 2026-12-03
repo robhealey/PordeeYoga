@@ -15,6 +15,7 @@ export interface PackageRow {
   renewable: number;
   shared: number;
   one_time_per_person: number;
+  max_per_member: number | null; // purchases allowed per member (not cancelled); null = no limit
   active: number;
   sale_starts_at: string | null; // UTC ISO; hidden and not purchasable before this
   sale_ends_at: string | null; // UTC ISO; no new purchases after this
@@ -204,6 +205,17 @@ export async function hasUsedOneTimePackage(
     .bind(packageId, fullName, phone)
     .first();
   return row != null;
+}
+
+/** Purchases of a package a member has made that count towards its per-member limit: everything
+ * except cancelled ones (abandoned checkouts are cancelled by the cron after a few minutes). */
+export async function countMemberPurchases(env: Env, userId: number, packageId: number): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM member_packages WHERE user_id = ? AND package_id = ? AND status != 'cancelled'"
+  )
+    .bind(userId, packageId)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
 }
 
 export async function createPendingMemberPackage(

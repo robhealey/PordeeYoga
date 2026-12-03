@@ -2918,6 +2918,7 @@ const EMPTY_PACKAGE_FORM = {
   renewable: false,
   shared: false,
   oneTimePerPerson: false,
+  maxPerMember: "", // empty = no limit
   sortOrder: "0",
   saleStartsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = on sale immediately
   saleEndsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = no deadline
@@ -2944,6 +2945,7 @@ function packageToForm(p: PackageCatalogRow): typeof EMPTY_PACKAGE_FORM {
     renewable: !!p.renewable,
     shared: !!p.shared,
     oneTimePerPerson: !!p.one_time_per_person,
+    maxPerMember: p.max_per_member == null ? "" : String(p.max_per_member),
     sortOrder: String(p.sort_order ?? 0),
     saleStartsAt: p.sale_starts_at ? toBangkokInput(p.sale_starts_at) : "",
     saleEndsAt: p.sale_ends_at ? toBangkokInput(p.sale_ends_at) : "",
@@ -3009,6 +3011,11 @@ function PackageCatalogTab() {
       setError("Sale end must be after sale start");
       return;
     }
+    const maxPerMember = optionalInt(form.maxPerMember);
+    if (maxPerMember != null && !(maxPerMember >= 1)) {
+      setError("Max per member must be 1 or more (leave it empty for no limit)");
+      return;
+    }
     const body = {
       name: form.name.trim(),
       priceCents: Math.round(price * 100),
@@ -3021,6 +3028,7 @@ function PackageCatalogTab() {
       renewable: form.renewable ? 1 : 0,
       shared: form.shared ? 1 : 0,
       oneTimePerPerson: form.oneTimePerPerson ? 1 : 0,
+      maxPerMember: optionalInt(form.maxPerMember),
       sortOrder: optionalInt(form.sortOrder) ?? 0,
       saleStartsAt: form.saleStartsAt || null,
       saleEndsAt: form.saleEndsAt || null,
@@ -3078,6 +3086,10 @@ function PackageCatalogTab() {
               <input type="number" min={1} value={form.maxBookingsPerDay} onChange={(e) => setForm({ ...form, maxBookingsPerDay: e.target.value })} className={`${input} w-24`} placeholder="no limit" />
             </label>
             <label className="text-xs text-sage-500">
+              Max per member
+              <input type="number" min={1} value={form.maxPerMember} onChange={(e) => setForm({ ...form, maxPerMember: e.target.value })} className={`${input} w-24`} placeholder="no limit" />
+            </label>
+            <label className="text-xs text-sage-500">
               Sort order
               <input type="number" value={form.sortOrder} onChange={(e) => setForm({ ...form, sortOrder: e.target.value })} className={`${input} w-20`} />
             </label>
@@ -3119,7 +3131,7 @@ function PackageCatalogTab() {
             </label>
             <label className="flex items-center gap-1">
               <input type="checkbox" checked={form.oneTimePerPerson} onChange={(e) => setForm({ ...form, oneTimePerPerson: e.target.checked })} />
-              One per person (e.g. trial)
+              Trial (one per name &amp; phone)
             </label>
           </div>
           {classTypes.length > 0 && (
@@ -3210,6 +3222,7 @@ function PackageCatalogTab() {
               <th className="p-2">Validity</th>
               <th className="p-2">Renewable</th>
               <th className="p-2">Shared</th>
+              <th className="p-2">Limit / member</th>
               <th className="p-2">Active</th>
               <th className="p-2">Sale</th>
               <th className="p-2" />
@@ -3229,6 +3242,10 @@ function PackageCatalogTab() {
                 <td className="p-2">{p.validity_value ? `${p.validity_value} ${p.validity_unit}` : "—"}</td>
                 <td className="p-2">{p.renewable ? "Yes" : "No"}</td>
                 <td className="p-2">{p.shared ? "Yes" : "No"}</td>
+                <td className="p-2 whitespace-nowrap">
+                  {p.max_per_member ? <span className="text-amber-700">{p.max_per_member}</span> : "No limit"}
+                  {!!p.one_time_per_person && <span className="ml-1 text-xs text-sage-500">· trial</span>}
+                </td>
                 <td className="p-2">{p.active ? "Yes" : "No"}</td>
                 <td className="p-2 whitespace-nowrap">
                   {p.sale_starts_at && new Date(p.sale_starts_at) > new Date() && (

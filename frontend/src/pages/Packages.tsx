@@ -357,6 +357,7 @@ export function Packages() {
             // One-time offers (trial) can't be repeated; everything else can be bought again, e.g. for a partner.
             const signedUp = !renewFor && !!pkg.one_time_per_person && activePackageIds.has(pkg.id);
             const ownedCount = activeMine.filter((mp) => mp.package_id === pkg.id).length;
+            const limitReached = !signedUp && !!pkg.max_per_member && pkg.purchased_count >= pkg.max_per_member;
             return (
               <div key={pkg.id} className="border border-sage-200 rounded-lg p-4 bg-white">
                 <div className="flex justify-between items-start">
@@ -377,8 +378,11 @@ export function Packages() {
                   </p>
                 )}
                 {pkg.shared === 1 && <p className="text-xs text-sage-400 mt-1">{t("packages.sharedPool")}</p>}
+                {!!pkg.max_per_member && (
+                  <p className="text-xs text-amber-700 mt-1">{t("packages.limitPerMember", { n: pkg.max_per_member })}</p>
+                )}
 
-                {ownedCount > 0 && !signedUp && (
+                {ownedCount > 0 && !signedUp && !limitReached && (
                   <p className="text-xs text-sage-500 mt-1">{t("packages.alreadyHave", { n: ownedCount })}</p>
                 )}
                 {signedUp ? (
@@ -386,6 +390,8 @@ export function Packages() {
                     <CheckBadge className="w-5 h-5 text-sage-500" />
                     {t("packages.signedUp")}
                   </div>
+                ) : limitReached ? (
+                  <p className="mt-3 text-sm text-sage-500">{t("packages.limitReached")}</p>
                 ) : trialFor?.id === pkg.id ? (
                   <form
                     onSubmit={(e) => {

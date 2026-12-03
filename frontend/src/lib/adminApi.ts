@@ -208,6 +208,7 @@ export interface PackageCatalogRow {
   renewable: number;
   shared: number;
   one_time_per_person: number;
+  max_per_member: number | null; // purchases allowed per member; null = no limit
   active: number;
   sort_order: number;
   sale_starts_at: string | null; // UTC ISO
