@@ -30,6 +30,8 @@ async function assertRenewable(env: Env, mp: MemberPackageRow): Promise<{ ok: tr
   const pkg = await getPackage(env, mp.package_id);
   if (!pkg) return { ok: false, error: "Package not found" };
   if (!pkg.renewable) return { ok: false, error: `${pkg.name} is not eligible for renewal` };
+  // Unlimited (monthly-type) packages have no classes to roll over, so renewal never applies.
+  if (pkg.credits == null) return { ok: false, error: `${pkg.name} is not eligible for renewal` };
   if (NON_RENEWABLE_KEYWORDS.some((k) => pkg.name.toLowerCase().includes(k))) {
     return { ok: false, error: `${pkg.name} is not eligible for renewal` };
   }

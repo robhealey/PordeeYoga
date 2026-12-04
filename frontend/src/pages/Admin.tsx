@@ -3025,7 +3025,7 @@ function PackageCatalogTab() {
       maxBookingsPerDay: optionalInt(form.maxBookingsPerDay),
       eligibleDays: form.weekendOnly ? ["sat", "sun", "holiday"] : null,
       eligibleClassTypeIds: form.classTypeIds.length ? form.classTypeIds : null,
-      renewable: form.renewable ? 1 : 0,
+      renewable: form.renewable && form.credits.trim() !== "" ? 1 : 0, // unlimited packages have nothing to roll over
       shared: form.shared ? 1 : 0,
       oneTimePerPerson: form.oneTimePerPerson ? 1 : 0,
       maxPerMember: optionalInt(form.maxPerMember),
@@ -3121,9 +3121,21 @@ function PackageCatalogTab() {
               <input type="checkbox" checked={form.weekendOnly} onChange={(e) => setForm({ ...form, weekendOnly: e.target.checked })} />
               Weekends &amp; holidays only
             </label>
-            <label className="flex items-center gap-1">
-              <input type="checkbox" checked={form.renewable} onChange={(e) => setForm({ ...form, renewable: e.target.checked })} />
-              Renewable
+            <label
+              className={`flex items-center gap-1 ${form.credits.trim() === "" ? "opacity-50" : ""}`}
+              title={
+                form.credits.trim() === ""
+                  ? "Only class-based packages can be renewable: unlimited packages have no remaining classes to roll over"
+                  : "Within a week of expiry, holders can buy a new package and roll their remaining classes into it"
+              }
+            >
+              <input
+                type="checkbox"
+                checked={form.renewable && form.credits.trim() !== ""}
+                disabled={form.credits.trim() === ""}
+                onChange={(e) => setForm({ ...form, renewable: e.target.checked })}
+              />
+              Renewable{form.credits.trim() === "" && " (class-based only)"}
             </label>
             <label className="flex items-center gap-1">
               <input type="checkbox" checked={form.shared} onChange={(e) => setForm({ ...form, shared: e.target.checked })} />
@@ -3240,7 +3252,7 @@ function PackageCatalogTab() {
                 </td>
                 <td className="p-2">{p.credits ?? "Unlimited"}</td>
                 <td className="p-2">{p.validity_value ? `${p.validity_value} ${p.validity_unit}` : "—"}</td>
-                <td className="p-2">{p.renewable ? "Yes" : "No"}</td>
+                <td className="p-2">{p.renewable && p.credits != null ? "Yes" : "No"}</td>
                 <td className="p-2">{p.shared ? "Yes" : "No"}</td>
                 <td className="p-2 whitespace-nowrap">
                   {p.max_per_member ? <span className="text-amber-700">{p.max_per_member}</span> : "No limit"}
