@@ -2,7 +2,7 @@ import type { Env } from "../env.d.ts";
 import { capacityFor, getSessionById } from "./db.ts";
 import { recomputeSessionStatus, type BookingResult } from "./bookings.ts";
 import { getLateBookingGraceMinutes, getSettingNumber } from "./settings.ts";
-import { endOfLocalDayIso, packageLastValidDate } from "./packages.ts";
+import { endOfLocalDayIso } from "./packages.ts";
 import { dateOnlyInTz } from "./holidays.ts";
 
 export interface BirthdayCoupon {
@@ -25,8 +25,9 @@ export interface BirthdayCouponListItem extends BirthdayCoupon {
   used_class_start: string | null;
 }
 
-/** Section 16: birthday coupons, single use. They expire at the end of the studio-local day
- * `birthday_coupon_validity_months` after issue, unless the admin gives a date (YYYY-MM-DD).
+/** Section 16: birthday coupons, single use. They're valid until the last day of the month they're
+ * issued in (studio time), i.e. the birth month, plus `birthday_coupon_extra_months` if the admin
+ * allows extra time, unless the admin gives a date (YYYY-MM-DD).
  * `birthdayYear` marks the coupon as that year's birthday coupon; returns null if the member
  * already has one for that year. */
 export async function issueBirthdayCoupon(
@@ -36,8 +37,15 @@ export async function issueBirthdayCoupon(
 ): Promise<BirthdayCoupon | null> {
   let lastDate = opts.expiresOn ?? null;
   if (!lastDate) {
-    const months = await getSettingNumber(env, "birthday_coupon_validity_months");
-    lastDate = packageLastValidDate(dateOnlyInTz(new Date().toISOString(), env.TIMEZONE), months, "month");
+    let extra = 0;
+    try {
+      extra = Math.max(0, Math.floor(await getSettingNumber(env, "birthday_coupon_extra_months")));
+    } catch {
+      // setting missing: birth month only
+    }
+    const [y, m] = dateOnlyInTz(new Date().toISOString(), env.TIMEZONE).split("-").map(Number);
+    // Day 0 of the following month = the last day of month m + extra.
+    lastDate = new Date(Date.UTC(y, m + extra, 0)).toISOString().slice(0, 10);
   }
   const row = await env.DB.prepare(
     `INSERT OR IGNORE INTO birthday_coupons (user_id, expires_at, status, birthday_year)
@@ -172,6 +180,9 @@ export async function bookWithBirthdayCoupon(
   const bookingWindowDays = await getSettingNumber(env, "booking_window_days");
   if (new Date(session.start_time).getTime() > Date.now() + bookingWindowDays * 24 * 60 * 60 * 1000) {
     return { ok: false, status: 400, error: `Classes can only be booked up to ${bookingWindowDays} days in advance` };
+  }
+  if (new Date(session.start_time).getTime() > new Date(coupon.expires_at).getTime()) {
+    return { ok: false, status: 400, error: "This coupon can only be used for classes before it expires" };
   }
   if (session.booked_count >= capacityFor(session)) {
     return { ok: false, status: 409, error: "Class is full. Join the waitlist instead." };

@@ -1586,9 +1586,9 @@ function invalidSetting(body: Record<string, unknown>): string | null {
     const type = String(body.birthday_discount_type ?? "percent");
     if (type === "percent" && v > 100) return "A percentage discount can't be more than 100";
   }
-  if ("birthday_coupon_validity_months" in body) {
-    const v = num("birthday_coupon_validity_months");
-    if (!Number.isInteger(v) || v < 1) return "Birthday coupon validity must be a whole number of months, 1 or more";
+  if ("birthday_coupon_extra_months" in body) {
+    const v = num("birthday_coupon_extra_months");
+    if (!Number.isInteger(v) || v < 0) return "Extra months for birthday coupons must be a whole number, 0 or more";
   }
   return null;
 }

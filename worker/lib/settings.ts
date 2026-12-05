@@ -11,7 +11,7 @@ export type SettingKey =
   | "renewal_extend_months"
   | "renewal_combine_activation_window_months"
   | "renewal_payment_grace_days"
-  | "birthday_coupon_validity_months"
+  | "birthday_coupon_extra_months"
   | "birthday_coupon_auto_issue"
   | "birthday_discount_type"
   | "birthday_discount_value"

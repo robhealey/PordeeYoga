@@ -148,7 +148,9 @@ export function ClassDetail() {
   if (!session) return <p className="text-sage-500">{t("classDetail.loading")}</p>;
 
   const isFull = session.spots_left <= 0;
-  const hasCoupons = !!coupons && coupons.length > 0;
+  // A coupon only covers classes up to its last valid day (normally the end of the birth month).
+  const classCoupons = (coupons ?? []).filter((c) => new Date(session.start_time) <= new Date(c.expires_at));
+  const hasCoupons = classCoupons.length > 0;
   const nothingToBookWith = !!packages && packages.length === 0 && !!coupons && !hasCoupons;
   const isCancelled = session.status === "cancelled_by_studio";
 
@@ -227,7 +229,7 @@ export function ClassDetail() {
         <div className="mt-4">
           <label className="text-sm text-sage-600">{packages && packages.length > 0 ? t("classDetail.orBirthdayCoupon") : t("classDetail.useBirthdayCoupon")}</label>
           <div className="mt-1 space-y-2">
-            {coupons!.map((c) => (
+            {classCoupons.map((c) => (
               <div
                 key={c.id}
                 className={`border rounded-md px-3 py-2 ${

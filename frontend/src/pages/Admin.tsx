@@ -2657,7 +2657,7 @@ function BirthdayCouponsPanel({
 
       {issuing && (
         <PromptModal
-          title="Issue a birthday coupon: last valid day (leave empty for the usual validity from Settings)"
+          title="Issue a birthday coupon: last valid day (leave empty for the end of this month, plus any extra months from Settings)"
           type="date"
           submitLabel="Issue coupon"
           onSubmit={(value) => {
@@ -3837,7 +3837,7 @@ function HolidaysTab() {
 /** Settings shown in their own Birthday section rather than the generic list. */
 const BIRTHDAY_SETTING_KEYS = [
   "birthday_coupon_auto_issue",
-  "birthday_coupon_validity_months",
+  "birthday_coupon_extra_months",
   "birthday_discount_type",
   "birthday_discount_value",
 ];
@@ -3893,12 +3893,15 @@ function SettingsTab() {
             </span>
           </label>
           <label className="flex items-center justify-between gap-2">
-            <span>Coupon valid for (months)</span>
+            <span>
+              Coupon valid until the end of the birth month, plus extra months
+              <span className="block text-xs text-sage-500">0 = birth month only. You can also change any single coupon&apos;s last day on the member&apos;s page.</span>
+            </span>
             <input
               type="number"
-              min={1}
-              value={settings.birthday_coupon_validity_months ?? ""}
-              onChange={(e) => set("birthday_coupon_validity_months", e.target.value)}
+              min={0}
+              value={settings.birthday_coupon_extra_months ?? ""}
+              onChange={(e) => set("birthday_coupon_extra_months", e.target.value)}
               className={`${input} w-24`}
             />
           </label>
