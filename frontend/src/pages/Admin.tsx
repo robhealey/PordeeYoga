@@ -10,6 +10,7 @@ import {
   type ClassTypeRow,
   type HolidayRow,
   type InstructorRow,
+  type AdminBirthdayCoupon,
   type MemberDetail,
   type PackageEligibilityRow,
   type MemberPackageRow,
@@ -1511,7 +1512,7 @@ function MemberProfile({ member: m }: { member: MemberRow }) {
   );
 }
 
-type MemberFilter = "all" | "active" | "expiring" | "pending_activation" | "no_package" | "new" | "walk_in";
+type MemberFilter = "all" | "active" | "expiring" | "pending_activation" | "no_package" | "new" | "walk_in" | "coupon_guest";
 type MemberSortKey = "nickname" | "expires" | "attended";
 
 const NEW_MEMBER_DAYS = 30;
@@ -1524,6 +1525,7 @@ const MEMBER_FILTERS: { key: MemberFilter; label: string; title?: string }[] = [
   { key: "no_package", label: "No Active Package", title: "Never bought one, expired, used up, or awaiting payment" },
   { key: "new", label: "New Members", title: `Joined in the last ${NEW_MEMBER_DAYS} days` },
   { key: "walk_in", label: "Walk-in Members", title: "Added by an admin, no LINE login yet" },
+  { key: "coupon_guest", label: "Coupon Guests", title: "Friends a member brought with their birthday coupon" },
 ];
 
 const PACKAGE_STATUS_STYLE: Record<MemberPackageStatus, { label: string; className: string }> = {
@@ -1555,6 +1557,8 @@ function memberMatchesFilter(m: MemberSummaryRow, f: MemberFilter): boolean {
       return Date.now() - parseServerTime(m.created_at) <= NEW_MEMBER_DAYS * 24 * 60 * 60 * 1000;
     case "walk_in":
       return !m.line_user_id;
+    case "coupon_guest":
+      return m.guest_of_user_id != null;
   }
 }
 
@@ -1700,7 +1704,7 @@ function MemberTable({
                 <td className="px-2 py-1.5 font-medium">{m.nickname || <span className="text-sage-300">—</span>}</td>
                 <td className="px-2 py-1.5">{fullName || <span className="text-sage-300">—</span>}</td>
                 <td className="px-2 py-1.5 text-sage-600">
-                  {m.line_user_id ? m.display_name : <span className="text-amber-600 text-xs">walk-in{m.display_name ? ` · ${m.display_name}` : ""}</span>}
+                  {m.line_user_id ? m.display_name : <span className="text-amber-600 text-xs">{m.guest_of_user_id != null ? "coupon guest" : "walk-in"}{m.display_name ? ` · ${m.display_name}` : ""}</span>}
                 </td>
                 <td className="px-2 py-1.5 text-sage-600">{m.phone || <span className="text-sage-300">—</span>}</td>
                 <td className="px-2 py-1.5 max-w-[14rem] truncate" title={m.package_name ?? undefined}>
@@ -1972,12 +1976,6 @@ function MembersTab() {
     }
   }
 
-  async function issueBirthdayCoupon() {
-    if (!detail) return;
-    await adminApi.issueBirthdayCoupon(detail.member.id);
-    setDetail(await adminApi.getMember(detail.member.id));
-  }
-
   async function changeRole(role: string) {
     if (!detail) return;
     await adminApi.updateMember(detail.member.id, { role });
@@ -2150,7 +2148,10 @@ function MembersTab() {
             {!detail.member.line_user_id && detail.member.role === "customer" && (
               <div className="mt-3 border border-amber-200 bg-amber-50 rounded-md p-2 text-sm">
                 <div className="flex items-center gap-2">
-                  <span className="text-amber-700 flex-1">Walk-in (no LINE login yet)</span>
+                  <span className="text-amber-700 flex-1">
+                    Walk-in (no LINE login yet)
+                    {detail.member.guest_of_user_id != null && " · a friend brought with a member's birthday coupon"}
+                  </span>
                   <button onClick={() => setMergeOpen((o) => !o)} className="text-sage-700 underline">
                     {mergeOpen ? "Close" : "Merge into LINE account…"}
                   </button>
@@ -2188,9 +2189,6 @@ function MembersTab() {
               </button>
               <button onClick={() => setAddClassOpen(true)} className="text-sm bg-sage-500 text-white px-3 py-1.5 rounded-md">
                 Add to a class…
-              </button>
-              <button onClick={() => void issueBirthdayCoupon()} className="text-sm text-sage-600 underline">
-                Issue birthday coupon
               </button>
             </div>
 
@@ -2568,21 +2566,234 @@ function MembersTab() {
               </table>
             </div>
 
-            {detail.birthdayCoupons.length > 0 && (
-              <>
-                <h3 className="font-medium mt-4">Birthday coupons</h3>
-                <ul className="text-sm space-y-1">
-                  {detail.birthdayCoupons.map((c) => (
-                    <li key={c.id}>
-                      {c.status} — expires {formatDate(c.expires_at)}
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
+            <BirthdayCouponsPanel member={detail.member} coupons={detail.birthdayCoupons} onChange={() => void reloadDetail()} />
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// -- Birthday coupons on the member detail page (section 16) ------------------------
+
+function BirthdayCouponsPanel({
+  member,
+  coupons,
+  onChange,
+}: {
+  member: MemberRow;
+  coupons: AdminBirthdayCoupon[];
+  onChange: () => void;
+}) {
+  const [issuing, setIssuing] = useState(false);
+  const [editing, setEditing] = useState<AdminBirthdayCoupon | null>(null);
+  const [booking, setBooking] = useState<AdminBirthdayCoupon | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    try {
+      await action();
+      onChange();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  return (
+    <div className="mt-4">
+      <div className="flex items-center gap-3">
+        <h3 className="font-medium">Birthday coupons</h3>
+        <span className="text-xs text-sage-500">
+          {member.birth_month
+            ? `Birth month: ${MONTH_NAMES[member.birth_month - 1]} (coupon issued automatically on the 1st, if switched on in Settings)`
+            : "No birth month set (edit the member to add it)"}
+        </span>
+      </div>
+      {error && <p className="text-sm text-red-600">{error}</p>}
+      {coupons.length === 0 && <p className="text-sm text-sage-400">None yet.</p>}
+      <ul className="text-sm space-y-1 mt-1">
+        {coupons.map((c) => (
+          <li key={c.id} className="flex flex-wrap items-center gap-x-2">
+            <span className={c.status === "active" ? "text-sage-800" : "text-sage-400"}>
+              {c.status === "active" ? "Ready to use" : c.status === "used" ? "Used" : "Expired"}
+            </span>
+            <span className="text-sage-500">
+              {c.birthday_year ? `${c.birthday_year} birthday` : "extra"} · issued {formatDate(c.issued_at)}
+              {c.status !== "used" && ` · last day ${formatDate(c.expires_at)}`}
+            </span>
+            {c.status === "used" && c.used_class_name && c.used_class_start && (
+              <span className="text-sage-500">
+                · {c.used_class_name}, {formatDateTime(c.used_class_start)}
+                {c.used_for_guest ? ` · for friend ${c.used_by_name}` : c.used_by_name ? ` · ${c.used_by_name}` : ""}
+              </span>
+            )}
+            {c.status === "active" && (
+              <button onClick={() => setBooking(c)} className="text-sage-600 underline">
+                Book a class…
+              </button>
+            )}
+            {c.status !== "used" && (
+              <>
+                <button onClick={() => setEditing(c)} className="text-sage-600 underline">
+                  Change last day
+                </button>
+                <button
+                  onClick={() => {
+                    if (confirm("Remove this coupon?")) void run(() => adminApi.deleteBirthdayCoupon(c.id));
+                  }}
+                  className="text-red-500 underline"
+                >
+                  Remove
+                </button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+      <button onClick={() => setIssuing(true)} className="mt-2 text-sm text-sage-600 underline">
+        Issue birthday coupon…
+      </button>
+
+      {issuing && (
+        <PromptModal
+          title="Issue a birthday coupon: last valid day (leave empty for the usual validity from Settings)"
+          type="date"
+          submitLabel="Issue coupon"
+          onSubmit={(value) => {
+            setIssuing(false);
+            void run(() => adminApi.issueBirthdayCoupon(member.id, value || undefined));
+          }}
+          onClose={() => setIssuing(false)}
+        />
+      )}
+      {editing && (
+        <PromptModal
+          title={`New last valid day (currently ${formatDate(editing.expires_at)})`}
+          type="date"
+          required
+          onSubmit={(value) => {
+            const id = editing.id;
+            setEditing(null);
+            void run(() => adminApi.setBirthdayCouponExpiry(id, value));
+          }}
+          onClose={() => setEditing(null)}
+        />
+      )}
+      {booking && (
+        <CouponBookModal
+          member={member}
+          coupon={booking}
+          onClose={() => setBooking(null)}
+          onBooked={() => {
+            setBooking(null);
+            onChange();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Admin books a class with a member's birthday coupon, for the member or for a friend by name. */
+function CouponBookModal({
+  member,
+  coupon,
+  onClose,
+  onBooked,
+}: {
+  member: MemberRow;
+  coupon: AdminBirthdayCoupon;
+  onClose: () => void;
+  onBooked: () => void;
+}) {
+  const [sessions, setSessions] = useState<SessionRow[] | null>(null);
+  const [sessionId, setSessionId] = useState("");
+  const [forFriend, setForFriend] = useState(false);
+  const [friendName, setFriendName] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    adminApi
+      .listSessions()
+      .then((r) => setSessions(r.sessions))
+      .catch((e) => setError(String(e)));
+  }, []);
+
+  const upcoming = (sessions ?? [])
+    .filter((s) => s.status !== "cancelled_by_studio" && new Date(s.start_time).getTime() > Date.now())
+    .sort((a, b) => a.start_time.localeCompare(b.start_time))
+    .slice(0, 200);
+
+  async function submit() {
+    if (!sessionId) return;
+    if (forFriend && !friendName.trim()) {
+      setError("Enter the friend's name");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await adminApi.bookBirthdayCoupon(coupon.id, Number(sessionId), forFriend ? friendName.trim() : undefined);
+      onBooked();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4">
+      <div className="bg-white rounded-lg p-4 w-full max-w-md space-y-3">
+        <h3 className="font-medium">Book a class with {member.display_name}&apos;s birthday coupon</h3>
+        <select
+          value={sessionId}
+          onChange={(e) => setSessionId(e.target.value)}
+          className="w-full border border-sage-200 rounded-md px-2 py-1 text-sm"
+        >
+          <option value="">{sessions ? "Choose a class…" : "Loading classes…"}</option>
+          {upcoming.map((s) => (
+            <option key={s.id} value={s.id}>
+              {formatDateTime(s.start_time)} · {s.class_name}
+              {s.instructor_name ? ` · ${s.instructor_name}` : ""}
+            </option>
+          ))}
+        </select>
+        <div className="text-sm space-y-1">
+          <label className="flex items-center gap-2">
+            <input type="radio" checked={!forFriend} onChange={() => setForFriend(false)} />
+            For {member.display_name}
+          </label>
+          <label className="flex items-center gap-2">
+            <input type="radio" checked={forFriend} onChange={() => setForFriend(true)} />
+            For a friend (no account needed)
+          </label>
+          {forFriend && (
+            <input
+              value={friendName}
+              onChange={(e) => setFriendName(e.target.value)}
+              maxLength={60}
+              placeholder="Friend's name"
+              className="w-full border border-sage-200 rounded-md px-2 py-1"
+            />
+          )}
+        </div>
+        {error && <p className="text-sm text-red-600">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <button onClick={onClose} className="text-sm px-3 py-1.5 text-sage-600">
+            Cancel
+          </button>
+          <button
+            onClick={() => void submit()}
+            disabled={!sessionId || submitting}
+            className="text-sm bg-sage-500 disabled:bg-sage-200 text-white px-3 py-1.5 rounded-md"
+          >
+            {submitting ? "Booking…" : "Book"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -2919,6 +3130,7 @@ const EMPTY_PACKAGE_FORM = {
   shared: false,
   oneTimePerPerson: false,
   maxPerMember: "", // empty = no limit
+  birthdayDiscount: false, // birthday discount applies in the member's birth month
   sortOrder: "0",
   saleStartsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = on sale immediately
   saleEndsAt: "", // Thailand wall-clock "YYYY-MM-DDTHH:mm"; empty = no deadline
@@ -2946,6 +3158,7 @@ function packageToForm(p: PackageCatalogRow): typeof EMPTY_PACKAGE_FORM {
     shared: !!p.shared,
     oneTimePerPerson: !!p.one_time_per_person,
     maxPerMember: p.max_per_member == null ? "" : String(p.max_per_member),
+    birthdayDiscount: !!p.birthday_discount,
     sortOrder: String(p.sort_order ?? 0),
     saleStartsAt: p.sale_starts_at ? toBangkokInput(p.sale_starts_at) : "",
     saleEndsAt: p.sale_ends_at ? toBangkokInput(p.sale_ends_at) : "",
@@ -3029,6 +3242,7 @@ function PackageCatalogTab() {
       shared: form.shared ? 1 : 0,
       oneTimePerPerson: form.oneTimePerPerson ? 1 : 0,
       maxPerMember: optionalInt(form.maxPerMember),
+      birthdayDiscount: form.birthdayDiscount ? 1 : 0,
       sortOrder: optionalInt(form.sortOrder) ?? 0,
       saleStartsAt: form.saleStartsAt || null,
       saleEndsAt: form.saleEndsAt || null,
@@ -3145,6 +3359,10 @@ function PackageCatalogTab() {
               <input type="checkbox" checked={form.oneTimePerPerson} onChange={(e) => setForm({ ...form, oneTimePerPerson: e.target.checked })} />
               Trial (one per name &amp; phone)
             </label>
+            <label className="flex items-center gap-1" title="Members pay the birthday price (set in Settings) during their birth month">
+              <input type="checkbox" checked={form.birthdayDiscount} onChange={(e) => setForm({ ...form, birthdayDiscount: e.target.checked })} />
+              Birthday discount
+            </label>
           </div>
           {classTypes.length > 0 && (
             <fieldset className="text-sm">
@@ -3246,6 +3464,7 @@ function PackageCatalogTab() {
                 <td className="p-2">
                   {p.name}
                   {p.requires_package_ids && <span className="ml-2 text-xs text-amber-700">members only</span>}
+                  {!!p.birthday_discount && <span className="ml-2 text-xs text-rose-600">🎂 birthday discount</span>}
                 </td>
                 <td className="p-2">
                   {(p.price_cents / 100).toFixed(2)} {p.currency}
@@ -3615,37 +3834,122 @@ function HolidaysTab() {
 
 // -- Settings (section 1) -------------------------------------------------------
 
+/** Settings shown in their own Birthday section rather than the generic list. */
+const BIRTHDAY_SETTING_KEYS = [
+  "birthday_coupon_auto_issue",
+  "birthday_coupon_validity_months",
+  "birthday_discount_type",
+  "birthday_discount_value",
+];
+
 function SettingsTab() {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [discountedPackages, setDiscountedPackages] = useState<string[] | null>(null);
 
   function load() {
     adminApi.listSettings().then((r) => setSettings(r.settings));
+    adminApi
+      .listPackageCatalog()
+      .then((r) => setDiscountedPackages(r.packages.filter((p) => p.birthday_discount && p.active).map((p) => p.name)));
   }
   useEffect(load, []);
 
   async function save() {
-    await adminApi.updateSettings(settings);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1500);
+    setError(null);
+    try {
+      setSettings((await adminApi.updateSettings(settings)).settings);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1500);
+    } catch (e) {
+      setError(String(e));
+    }
   }
 
+  const set = (key: string, value: string) => setSettings({ ...settings, [key]: value });
+  const input = "border border-sage-200 rounded-md px-2 py-1 text-sm";
+
   return (
-    <div className="bg-white border border-sage-200 rounded-lg p-4 max-w-lg">
-      <p className="text-sm text-sage-500 mb-3">Business-rule settings — changes take effect immediately.</p>
-      <div className="space-y-2">
-        {Object.entries(settings).map(([key, value]) => (
-          <div key={key} className="flex justify-between items-center gap-2">
-            <label className="text-sm">{key.replace(/_/g, " ")}</label>
+    <div className="space-y-4 max-w-lg">
+      <div className="bg-white border border-sage-200 rounded-lg p-4">
+        <h3 className="font-medium mb-1">🎂 Birthday promotions</h3>
+        <p className="text-xs text-sage-500 mb-3">
+          Based on the birth month you record on each member&apos;s profile (Members → Edit). Months are counted in Thailand time.
+        </p>
+        <div className="space-y-3 text-sm">
+          <label className="flex items-start gap-2">
             <input
-              value={value}
-              onChange={(e) => setSettings({ ...settings, [key]: e.target.value })}
-              className="w-32 border border-sage-200 rounded-md px-2 py-1 text-sm"
+              type="checkbox"
+              className="mt-1"
+              checked={settings.birthday_coupon_auto_issue === "1"}
+              onChange={(e) => set("birthday_coupon_auto_issue", e.target.checked ? "1" : "0")}
             />
+            <span>
+              Issue a free-class coupon automatically on the 1st of each member&apos;s birth month (from 9:00), and tell them on LINE.
+              <span className="block text-xs text-sage-500">
+                One per member per year. A coupon you issue by hand during their birth month counts as that year&apos;s.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-center justify-between gap-2">
+            <span>Coupon valid for (months)</span>
+            <input
+              type="number"
+              min={1}
+              value={settings.birthday_coupon_validity_months ?? ""}
+              onChange={(e) => set("birthday_coupon_validity_months", e.target.value)}
+              className={`${input} w-24`}
+            />
+          </label>
+          <div className="flex items-center justify-between gap-2">
+            <span>Birthday discount (0 = off)</span>
+            <span className="flex gap-1">
+              <input
+                type="number"
+                min={0}
+                value={settings.birthday_discount_value ?? ""}
+                onChange={(e) => set("birthday_discount_value", e.target.value)}
+                className={`${input} w-24`}
+              />
+              <select
+                value={settings.birthday_discount_type ?? "percent"}
+                onChange={(e) => set("birthday_discount_type", e.target.value)}
+                className={input}
+              >
+                <option value="percent">% off</option>
+                <option value="amount">THB off</option>
+              </select>
+            </span>
           </div>
-        ))}
+          <p className="text-xs text-sage-500">
+            Applies during the member&apos;s birth month to packages with &quot;Birthday discount&quot; ticked (Packages tab)
+            {discountedPackages == null
+              ? "."
+              : discountedPackages.length === 0
+                ? ": none ticked yet."
+                : `: ${discountedPackages.join(", ")}.`}{" "}
+            Prices are rounded to whole baht.
+          </p>
+        </div>
       </div>
-      <button onClick={() => void save()} className="mt-4 bg-sage-500 text-white px-3 py-1.5 rounded-md text-sm">
+
+      <div className="bg-white border border-sage-200 rounded-lg p-4">
+        <p className="text-sm text-sage-500 mb-3">Business-rule settings — changes take effect immediately.</p>
+        <div className="space-y-2">
+          {Object.entries(settings)
+            .filter(([key]) => !BIRTHDAY_SETTING_KEYS.includes(key))
+            .map(([key, value]) => (
+              <div key={key} className="flex justify-between items-center gap-2">
+                <label className="text-sm">{key.replace(/_/g, " ")}</label>
+                <input value={value} onChange={(e) => set(key, e.target.value)} className={`w-32 ${input}`} />
+              </div>
+            ))}
+        </div>
+      </div>
+
+      {error && <p className="text-sm text-red-600">{error}</p>}
+      <button onClick={() => void save()} className="bg-sage-500 text-white px-3 py-1.5 rounded-md text-sm">
         {saved ? "Saved!" : "Save settings"}
       </button>
     </div>

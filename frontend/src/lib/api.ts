@@ -56,10 +56,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ classSessionId, memberPackageId }),
     }),
-  bookWithBirthdayCoupon: (classSessionId: number, birthdayCouponId: number, attendeeUserId?: number) =>
+  /** `guestName` books the coupon for a friend (no account needed); leave it out to book for yourself. */
+  bookWithBirthdayCoupon: (classSessionId: number, birthdayCouponId: number, guestName?: string) =>
     request<{ booking: { id: number } }>("/bookings/birthday-coupon", {
       method: "POST",
-      body: JSON.stringify({ classSessionId, birthdayCouponId, attendeeUserId }),
+      body: JSON.stringify({ classSessionId, birthdayCouponId, guestName }),
     }),
   myBookings: () => request<{ bookings: MyBooking[] }>("/bookings/me"),
   getBooking: (id: number) => request<{ booking: BookingDetail }>(`/bookings/${id}`),
@@ -144,6 +145,7 @@ export interface BookingDetail {
   package_name: string | null;
   package_note?: string | null;
   birthday_coupon_id: number | null;
+  guest_name: string | null; // set when this is a friend you booked with your birthday coupon
 }
 
 export type MyBooking = BookingDetail;
@@ -184,6 +186,7 @@ export interface PackageCatalogItem {
   sale_ends_at: string | null; // UTC ISO; promo stops selling after this
   members_only: boolean; // only current holders of certain packages can see/buy it
   buy_by: string | null; // UTC ISO; this member's last chance to buy a members-only package
+  birthday_price_cents: number | null; // this member's birth-month price, when the birthday discount applies
 }
 
 export interface MemberPackage {
@@ -242,4 +245,8 @@ export interface BirthdayCoupon {
   status: "active" | "used" | "expired";
   actual_user_id: number | null;
   used_at: string | null;
+  used_by_name: string | null;
+  used_for_guest: number; // 1 = used for a friend without an account
+  used_class_name: string | null;
+  used_class_start: string | null;
 }

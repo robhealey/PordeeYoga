@@ -21,6 +21,7 @@ import { getSettingNumber } from "../lib/settings.ts";
 import { listBirthdayCouponsForUser } from "../lib/coupons.ts";
 import { pushToOwners } from "../lib/line.ts";
 import { isMembersOnly, purchaseEligibility } from "../lib/packageEligibility.ts";
+import { birthdayPriceCents, birthdayPriceFor, getBirthdayDiscount, isInBirthMonth } from "../lib/birthday.ts";
 
 const packages = new Hono<AppEnv>();
 
@@ -29,14 +30,17 @@ packages.use("*", attachUser);
 packages.get("/", async (c) => {
   const userId = c.get("user")?.id ?? null;
   const rows = await listActivePackages(c.env);
+  // Members in their birth month see the birthday price on packages marked for the discount.
+  const discount = userId != null && (await isInBirthMonth(c.env, userId)) ? await getBirthdayDiscount(c.env) : null;
   // Members-only packages (e.g. 1 Month (Renewal)) are hidden from anyone not currently eligible.
   const visible = await Promise.all(
     rows.map(async (pkg) => {
       // How many this member has bought, only needed for packages with a per-member limit.
       const purchased_count = pkg.max_per_member && userId != null ? await countMemberPurchases(c.env, userId, pkg.id) : 0;
-      if (!isMembersOnly(pkg)) return { ...pkg, members_only: false, buy_by: null, purchased_count };
+      const birthday_price_cents = birthdayPriceCents(pkg, discount);
+      if (!isMembersOnly(pkg)) return { ...pkg, members_only: false, buy_by: null, purchased_count, birthday_price_cents };
       const e = await purchaseEligibility(c.env, pkg, userId);
-      return e.eligible ? { ...pkg, members_only: true, buy_by: e.deadline, purchased_count } : null;
+      return e.eligible ? { ...pkg, members_only: true, buy_by: e.deadline, purchased_count, birthday_price_cents } : null;
     })
   );
   return c.json({ packages: visible.filter((p) => p != null) });
@@ -136,7 +140,8 @@ packages.post("/purchase", requireUser, async (c) => {
     if (!old || old.user_id !== user.id) return c.json({ error: "Not your package" }, 403);
   }
 
-  const memberPackage = await createPendingMemberPackage(c.env, user.id, pkg, body.renewOldMemberPackageId, body.note);
+  const birthdayPrice = await birthdayPriceFor(c.env, pkg, user.id);
+  const memberPackage = await createPendingMemberPackage(c.env, user.id, pkg, body.renewOldMemberPackageId, body.note, birthdayPrice);
   return c.json({ memberPackage }, 201);
 });
 

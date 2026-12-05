@@ -335,7 +335,16 @@ export function Packages() {
                 <span className={c.status === "active" ? "text-sage-700" : "text-sage-400"}>
                   {c.status === "active" ? t("packages.couponReady") : c.status === "used" ? t("packages.couponUsed") : t("packages.couponExpired")}
                 </span>
-                <span className="text-sage-400"> · {t("packages.expires", { date: formatDate(c.expires_at) })}</span>
+                {c.status === "used" && c.used_class_name && c.used_class_start ? (
+                  <span className="text-sage-400">
+                    {" "}
+                    · {c.used_class_name}, {formatDate(c.used_class_start)}
+                    {c.used_for_guest ? ` · ${t("packages.couponUsedFor", { name: c.used_by_name ?? "" })}` : ""}
+                  </span>
+                ) : (
+                  <span className="text-sage-400"> · {t("packages.expires", { date: formatDate(c.expires_at) })}</span>
+                )}
+                {c.status === "active" && <p className="text-xs text-sage-500 mt-1">{t("packages.couponHowTo")}</p>}
               </div>
             ))}
           </div>
@@ -362,9 +371,19 @@ export function Packages() {
               <div key={pkg.id} className="border border-sage-200 rounded-lg p-4 bg-white">
                 <div className="flex justify-between items-start">
                   <h3 className="font-medium">{pkg.name}</h3>
-                  <span className="text-sage-600 text-sm">{formatMoney(pkg.price_cents, pkg.currency)}</span>
+                  {pkg.birthday_price_cents != null ? (
+                    <span className="text-sm text-right">
+                      <span className="text-sage-400 line-through mr-1">{formatMoney(pkg.price_cents, pkg.currency)}</span>
+                      <span className="text-rose-600 font-medium">{formatMoney(pkg.birthday_price_cents, pkg.currency)}</span>
+                    </span>
+                  ) : (
+                    <span className="text-sage-600 text-sm">{formatMoney(pkg.price_cents, pkg.currency)}</span>
+                  )}
                 </div>
                 <p className="text-sm text-sage-500 mt-1">{validity(pkg)}</p>
+                {pkg.birthday_price_cents != null && (
+                  <p className="text-xs text-rose-600 mt-1">🎂 {t("packages.birthdayPrice")}</p>
+                )}
                 {pkg.sale_ends_at && (
                   <p className="text-xs text-amber-700 mt-1">
                     {t("packages.saleEnds", { date: formatDateTime(pkg.sale_ends_at, { timeZone: "Asia/Bangkok" }) })}

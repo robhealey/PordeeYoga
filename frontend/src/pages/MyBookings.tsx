@@ -134,6 +134,8 @@ export function MyBookings() {
             <div>
               <p className="font-medium">{b.class_name}</p>
               <p className="text-sm text-sage-500">{formatWhen(b.start_time)}</p>
+              {b.guest_name && <p className="text-sm text-sage-700">{t("myBookings.forFriend", { name: b.guest_name })}</p>}
+              {b.birthday_coupon_id != null && <p className="text-xs text-sage-500">🎂 {t("classDetail.birthdayCoupon")}</p>}
               <p className={`text-xs mt-1 ${statusColor[b.status] ?? ""}`}>{statusLabel[b.status] ?? b.status}</p>
               {b.package_name && (multiplePackages || b.package_note) && (
                 <p className="text-xs text-sage-500">

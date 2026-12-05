@@ -36,8 +36,11 @@ import {
 } from "../lib/renewals.ts";
 import {
   addSharedCouponMember,
+  bookWithBirthdayCoupon,
+  getBirthdayCoupon,
   issueBirthdayCoupon,
   listBirthdayCouponsForUser,
+  setBirthdayCouponExpiry,
   listSharedCouponMembers,
   listSharedCouponUsage,
   removeSharedCouponMember,
@@ -49,6 +52,7 @@ import { formatDateForMessage } from "../lib/dateFormat.ts";
 import { isMembersOnly, purchaseEligibility } from "../lib/packageEligibility.ts";
 import type { PackageRow } from "../lib/packages.ts";
 import { CLASS_LEVELS, type ClassLevel } from "../lib/db.ts";
+import { localYearMonth } from "../lib/birthday.ts";
 
 const admin = new Hono<AppEnv>();
 
@@ -636,7 +640,7 @@ function cleanMemberProfile(body: Record<string, unknown>): { ok: true; values: 
   return { ok: true, values };
 }
 
-const MEMBER_LIST_COLUMNS = "id, line_user_id, display_name, nickname, first_name, last_name, phone, role, created_at";
+const MEMBER_LIST_COLUMNS = "id, line_user_id, display_name, nickname, first_name, last_name, phone, role, created_at, guest_of_user_id";
 
 /** Admin list status of a member's package situation, most useful one first. */
 type MemberPackageStatus = "active" | "expiring" | "pending_activation" | "pending_payment" | "expired" | "none";
@@ -959,11 +963,59 @@ admin.post("/members/:id/bookings", async (c) => {
   return c.json(result.data, 201);
 });
 
-/** Section 16: admin issues a birthday coupon to a member. */
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Section 16: admin issues a birthday coupon to a member. Optional `expiresOn` (YYYY-MM-DD, last
+ * valid day) overrides the usual validity. Issued during the member's birth month, it counts as this
+ * year's birthday coupon, so the automatic issue won't give them another. */
 admin.post("/members/:id/birthday-coupon", async (c) => {
   const id = Number(c.req.param("id"));
-  const coupon = await issueBirthdayCoupon(c.env, id);
+  const body = await c.req.json<{ expiresOn?: string | null }>().catch(() => ({}) as { expiresOn?: string | null });
+  if (body.expiresOn && !DATE_RE.test(body.expiresOn)) return c.json({ error: "expiresOn must be a YYYY-MM-DD date" }, 400);
+  const member = await c.env.DB.prepare("SELECT birth_month FROM users WHERE id = ?").bind(id).first<{ birth_month: number | null }>();
+  if (!member) return c.json({ error: "Not found" }, 404);
+  const { year, month } = localYearMonth(c.env);
+  const expiresOn = body.expiresOn || null;
+  const coupon =
+    (member.birth_month === month ? await issueBirthdayCoupon(c.env, id, { expiresOn, birthdayYear: year }) : null) ??
+    (await issueBirthdayCoupon(c.env, id, { expiresOn }));
   return c.json({ coupon }, 201);
+});
+
+/** Admin changes an unused coupon's last valid day (YYYY-MM-DD). */
+admin.patch("/birthday-coupons/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { expiresOn } = await c.req.json<{ expiresOn?: string }>();
+  if (!expiresOn || !DATE_RE.test(expiresOn)) return c.json({ error: "expiresOn must be a YYYY-MM-DD date" }, 400);
+  const coupon = await setBirthdayCouponExpiry(c.env, id, expiresOn);
+  if (!coupon) return c.json({ error: "Coupon not found, or already used" }, 404);
+  return c.json({ coupon });
+});
+
+/** Admin removes a coupon issued by mistake. Used coupons stay, as the class booking refers to them. */
+admin.delete("/birthday-coupons/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const result = await c.env.DB.prepare("DELETE FROM birthday_coupons WHERE id = ? AND status != 'used'").bind(id).run();
+  if (!result.meta.changes) return c.json({ error: "Coupon not found, or already used" }, 404);
+  return c.json({ ok: true });
+});
+
+/** Admin books a class with a member's coupon: for the member, or for a friend by name (no account needed). */
+admin.post("/birthday-coupons/:id/book", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await c.req.json<{ classSessionId: number; guestName?: string | null }>();
+  if (!Number.isInteger(body.classSessionId)) return c.json({ error: "classSessionId is required" }, 400);
+  const coupon = await getBirthdayCoupon(c.env, id);
+  if (!coupon) return c.json({ error: "Coupon not found" }, 404);
+  const result = await bookWithBirthdayCoupon(c.env, {
+    classSessionId: body.classSessionId,
+    birthdayCouponId: id,
+    attendee: body.guestName != null && body.guestName.trim() ? { kind: "guest", name: body.guestName } : { kind: "self" },
+    requestingUserId: c.get("user")!.id,
+    isAdmin: true,
+  });
+  if (!result.ok) return c.json({ error: result.error }, (result.status ?? 400) as 400 | 403 | 404 | 409);
+  return c.json({ booking: result.data }, 201);
 });
 
 // -- Package catalog (section 3) --------------------------------------------------
@@ -1015,8 +1067,8 @@ admin.post("/packages", async (c) => {
     `INSERT INTO packages
        (name, price_cents, currency, credits, validity_value, validity_unit, eligible_class_type_ids,
         eligible_days, max_bookings_per_day, renewable, shared, one_time_per_person, active, sort_order, sale_ends_at,
-        requires_package_ids, sale_starts_at, max_per_member)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
+        requires_package_ids, sale_starts_at, max_per_member, birthday_discount)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
   )
     .bind(
       body.name,
@@ -1036,7 +1088,8 @@ admin.post("/packages", async (c) => {
       saleEndsAt.value,
       requires.value,
       saleStartsAt.value,
-      maxPerMember.value
+      maxPerMember.value,
+      body.birthdayDiscount ? 1 : 0
     )
     .first();
   return c.json({ package: row }, 201);
@@ -1056,6 +1109,7 @@ admin.patch("/packages/:id", async (c) => {
     renewable: "renewable",
     shared: "shared",
     oneTimePerPerson: "one_time_per_person",
+    birthdayDiscount: "birthday_discount",
     active: "active",
     sortOrder: "sort_order",
   };
@@ -1517,6 +1571,28 @@ admin.delete("/holidays/:id", async (c) => {
 
 // -- Configurable business-rule settings (section 1) ------------------------------
 
+/** Checks the settings that have a fixed set of valid values; returns an error message or null. */
+function invalidSetting(body: Record<string, unknown>): string | null {
+  const num = (k: string) => Number(body[k]);
+  if ("birthday_coupon_auto_issue" in body && !["0", "1"].includes(String(body.birthday_coupon_auto_issue))) {
+    return "birthday_coupon_auto_issue must be 0 or 1";
+  }
+  if ("birthday_discount_type" in body && !["percent", "amount"].includes(String(body.birthday_discount_type))) {
+    return "birthday_discount_type must be percent or amount";
+  }
+  if ("birthday_discount_value" in body) {
+    const v = num("birthday_discount_value");
+    if (!Number.isFinite(v) || v < 0) return "Birthday discount must be 0 or more";
+    const type = String(body.birthday_discount_type ?? "percent");
+    if (type === "percent" && v > 100) return "A percentage discount can't be more than 100";
+  }
+  if ("birthday_coupon_validity_months" in body) {
+    const v = num("birthday_coupon_validity_months");
+    if (!Number.isInteger(v) || v < 1) return "Birthday coupon validity must be a whole number of months, 1 or more";
+  }
+  return null;
+}
+
 admin.get("/settings", async (c) => {
   const settings = await getAllSettings(c.env);
   return c.json({ settings });
@@ -1524,6 +1600,8 @@ admin.get("/settings", async (c) => {
 
 admin.patch("/settings", async (c) => {
   const body = await c.req.json<Record<string, string>>();
+  const invalid = invalidSetting(body);
+  if (invalid) return c.json({ error: invalid }, 400);
   for (const [key, value] of Object.entries(body)) {
     await setSetting(c.env, key as SettingKey, String(value));
   }

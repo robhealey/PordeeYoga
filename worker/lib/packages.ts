@@ -21,6 +21,7 @@ export interface PackageRow {
   sale_ends_at: string | null; // UTC ISO; no new purchases after this
   deleted_at: string | null; // soft-deleted from the catalog
   requires_package_ids: string | null; // JSON array; members-only package (see packageEligibility.ts)
+  birthday_discount: number; // 1 = members in their birth month get the birthday discount (see birthday.ts)
 }
 
 /** Whether new purchases are allowed. Inactive, soft-deleted, not-yet-on-sale or past-deadline
@@ -56,6 +57,7 @@ export interface MemberPackageRow {
   extension_days: number; // total days added by admin extensions
   package_year: number | null; // package number (e.g. 2026-03), set once paid; see assignPackageNumber
   package_seq: number | null;
+  birthday_discount_cents: number; // how much the birthday discount took off the price
 }
 
 /** Gives a paid package its per-member number (YYYY-NN, year of purchase in studio time, restarting
@@ -223,13 +225,16 @@ export async function createPendingMemberPackage(
   userId: number,
   pkg: PackageRow,
   combinedFromMemberPackageId?: number,
-  note?: string | null
+  note?: string | null,
+  /** Birthday price, when the member gets the birthday discount on this package. */
+  birthdayPriceCents?: number | null
 ): Promise<MemberPackageRow> {
+  const price = birthdayPriceCents ?? pkg.price_cents;
   const row = await env.DB.prepare(
-    `INSERT INTO member_packages (user_id, package_id, credits_total, price_paid_cents, currency, status, combined_from_member_package_id, note)
-     VALUES (?, ?, ?, ?, ?, 'pending_payment', ?, ?) RETURNING *`
+    `INSERT INTO member_packages (user_id, package_id, credits_total, price_paid_cents, currency, status, combined_from_member_package_id, note, birthday_discount_cents)
+     VALUES (?, ?, ?, ?, ?, 'pending_payment', ?, ?, ?) RETURNING *`
   )
-    .bind(userId, pkg.id, pkg.credits, pkg.price_cents, pkg.currency, combinedFromMemberPackageId ?? null, note?.trim().slice(0, 100) || null)
+    .bind(userId, pkg.id, pkg.credits, price, pkg.currency, combinedFromMemberPackageId ?? null, note?.trim().slice(0, 100) || null, pkg.price_cents - price)
     .first<MemberPackageRow>();
   if (!row) throw new Error("Failed to create member package");
   if (combinedFromMemberPackageId) {

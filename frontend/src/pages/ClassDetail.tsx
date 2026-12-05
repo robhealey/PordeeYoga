@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, type ClassSession, type MemberPackage } from "../lib/api";
+import { api, type BirthdayCoupon, type ClassSession, type MemberPackage } from "../lib/api";
 import { useAuth } from "../lib/AuthContext";
 import { useLanguage } from "../lib/i18n";
 import { formatDate, formatDateTimeLong } from "../lib/dateFormat";
@@ -14,6 +14,11 @@ export function ClassDetail() {
   const [session, setSession] = useState<ClassSession | null>(null);
   const [packages, setPackages] = useState<MemberPackage[] | null>(null);
   const [selectedPackageId, setSelectedPackageId] = useState<number | null>(null);
+  const [coupons, setCoupons] = useState<BirthdayCoupon[] | null>(null);
+  // A birthday coupon picked instead of a package, and who it's for (empty name = the member).
+  const [selectedCouponId, setSelectedCouponId] = useState<number | null>(null);
+  const [forFriend, setForFriend] = useState(false);
+  const [friendName, setFriendName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [waitlisted, setWaitlisted] = useState(false);
@@ -35,6 +40,9 @@ export function ClassDetail() {
   useEffect(() => {
     if (!user) return;
     api.usablePackages().then((r) => setPackages(r.memberPackages));
+    api
+      .myBirthdayCoupons()
+      .then((r) => setCoupons(r.coupons.filter((c) => c.status === "active" && new Date(c.expires_at) > new Date())));
   }, [user]);
 
   // Packages this member has already used to book this class — each package can only hold one spot.
@@ -45,7 +53,7 @@ export function ClassDetail() {
 
   // Keep the selection on a package that can still book this class.
   useEffect(() => {
-    if (!packages) return;
+    if (!packages || selectedCouponId != null) return;
     if (selectedPackageId && packages.some((p) => p.id === selectedPackageId) && !bookedPackageIds.has(selectedPackageId)) return;
     setSelectedPackageId(packages.find((p) => !bookedPackageIds.has(p.id))?.id ?? null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -60,6 +68,10 @@ export function ClassDetail() {
     if (!session) return;
     if (!user) {
       await loginWithLine();
+      return;
+    }
+    if (selectedCouponId != null) {
+      await bookWithCoupon(selectedCouponId);
       return;
     }
     if (!selectedPackageId) return;
@@ -85,6 +97,35 @@ export function ClassDetail() {
     }
   }
 
+  async function bookWithCoupon(couponId: number) {
+    if (!session) return;
+    const friend = forFriend ? friendName.trim() : "";
+    if (forFriend && !friend) {
+      setError(t("classDetail.friendNameRequired"));
+      return;
+    }
+    const when = formatDateTimeLong(session.start_time);
+    const message = friend
+      ? t("classDetail.confirmCouponFriend", { cls: session.class_name, when, name: friend })
+      : t("classDetail.confirmCoupon", { cls: session.class_name, when });
+    if (!window.confirm(message)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.bookWithBirthdayCoupon(session.id, couponId, friend || undefined);
+      navigate("/my-bookings");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function selectPackage(id: number) {
+    setSelectedCouponId(null);
+    setSelectedPackageId(id);
+  }
+
   async function handleJoinWaitlist() {
     if (!session) return;
     if (!user) {
@@ -107,6 +148,8 @@ export function ClassDetail() {
   if (!session) return <p className="text-sage-500">{t("classDetail.loading")}</p>;
 
   const isFull = session.spots_left <= 0;
+  const hasCoupons = !!coupons && coupons.length > 0;
+  const nothingToBookWith = !!packages && packages.length === 0 && !!coupons && !hasCoupons;
   const isCancelled = session.status === "cancelled_by_studio";
 
   return (
@@ -130,7 +173,7 @@ export function ClassDetail() {
 
       {error && <p className="mt-3 text-red-600 text-sm">{error}</p>}
 
-      {!isCancelled && user && packages && packages.length === 0 && (
+      {!isCancelled && user && nothingToBookWith && (
         <div className="mt-4 bg-amber-50 border border-amber-200 rounded-md p-3 text-sm">
           {t("classDetail.noPackage")}{" "}
           <Link to="/packages" className="underline text-sage-700">
@@ -150,7 +193,7 @@ export function ClassDetail() {
                 className={`flex items-start gap-3 border rounded-md px-3 py-2 ${
                   bookedPackageIds.has(mp.id)
                     ? "border-sage-100 bg-sage-50 opacity-60 cursor-not-allowed"
-                    : selectedPackageId === mp.id
+                    : selectedCouponId == null && selectedPackageId === mp.id
                       ? "border-sage-500 bg-sage-50 cursor-pointer"
                       : "border-sage-200 bg-white cursor-pointer"
                 }`}
@@ -159,8 +202,8 @@ export function ClassDetail() {
                   type="radio"
                   name="member-package"
                   disabled={bookedPackageIds.has(mp.id)}
-                  checked={selectedPackageId === mp.id}
-                  onChange={() => setSelectedPackageId(mp.id)}
+                  checked={selectedCouponId == null && selectedPackageId === mp.id}
+                  onChange={() => selectPackage(mp.id)}
                   className="mt-1"
                 />
                 <span className="flex-1">
@@ -180,10 +223,69 @@ export function ClassDetail() {
         </div>
       )}
 
+      {!isCancelled && !isFull && user && hasCoupons && (
+        <div className="mt-4">
+          <label className="text-sm text-sage-600">{packages && packages.length > 0 ? t("classDetail.orBirthdayCoupon") : t("classDetail.useBirthdayCoupon")}</label>
+          <div className="mt-1 space-y-2">
+            {coupons!.map((c) => (
+              <div
+                key={c.id}
+                className={`border rounded-md px-3 py-2 ${
+                  selectedCouponId === c.id ? "border-sage-500 bg-sage-50" : "border-sage-200 bg-white"
+                }`}
+              >
+                <label className="flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="member-package"
+                    checked={selectedCouponId === c.id}
+                    onChange={() => setSelectedCouponId(c.id)}
+                    className="mt-1"
+                  />
+                  <span className="flex-1">
+                    <span className="block font-medium text-sage-800">🎂 {t("classDetail.birthdayCoupon")}</span>
+                    <span className="block text-sm text-sage-500">
+                      {t("classDetail.freeClass")} — {t("classDetail.expires", { date: formatDate(c.expires_at) })}
+                    </span>
+                  </span>
+                </label>
+                {selectedCouponId === c.id && (
+                  <div className="mt-2 ml-7 space-y-1 text-sm text-sage-700">
+                    <label className="flex items-center gap-2">
+                      <input type="radio" name="coupon-for" checked={!forFriend} onChange={() => setForFriend(false)} />
+                      {t("classDetail.couponForMe")}
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input type="radio" name="coupon-for" checked={forFriend} onChange={() => setForFriend(true)} />
+                      {t("classDetail.couponForFriend")}
+                    </label>
+                    {forFriend && (
+                      <>
+                        <input
+                          value={friendName}
+                          onChange={(e) => setFriendName(e.target.value)}
+                          maxLength={60}
+                          placeholder={t("classDetail.friendNamePlaceholder")}
+                          className="w-full border border-sage-200 rounded-md px-2 py-1 bg-white"
+                        />
+                        <p className="text-xs text-sage-400">{t("classDetail.friendNoAccount")}</p>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {!isCancelled && !isFull && (
         <button
           onClick={() => void handleBook()}
-          disabled={busy || (!!user && (!packages || packages.length === 0 || selectedPackageId == null))}
+          disabled={
+            busy ||
+            (!!user && selectedCouponId == null && (!packages || packages.length === 0 || selectedPackageId == null))
+          }
           className="mt-4 bg-sage-500 disabled:bg-sage-200 text-white px-4 py-2 rounded-md hover:bg-sage-600"
         >
           {busy ? t("classDetail.booking") : user ? t("classDetail.book") : t("classDetail.loginToBook")}
@@ -214,15 +316,16 @@ export function ClassDetail() {
           <p className="text-sm text-sage-400">{t("classDetail.noAttendees")}</p>
         )}
         {user && attendees != null && attendees.length > 0 && (
-          <ul className="space-y-1 text-sm text-sage-700">
+          <ol className="space-y-1 text-sm text-sage-700">
             {attendees.map((a, i) => (
               <li key={i}>
+                <span className="inline-block w-6 text-sage-400 tabular-nums">{i + 1}.</span>
                 {a.name}
                 {a.mine && <span className="text-sage-400"> ({t("classDetail.you")})</span>}
                 {a.note && <span className="text-sage-500 italic"> · {a.note}</span>}
               </li>
             ))}
-          </ul>
+          </ol>
         )}
       </div>
     </div>

@@ -43,6 +43,16 @@ async function getBookingRow(env: Env, id: number): Promise<BookingRow | null> {
   return row ?? null;
 }
 
+/** A member may manage their own bookings, and ones they made for a friend with their birthday coupon. */
+async function memberMayManage(env: Env, booking: BookingRow, userId: number): Promise<boolean> {
+  if (booking.user_id === userId) return true;
+  if (!booking.birthday_coupon_id) return false;
+  const coupon = await env.DB.prepare("SELECT user_id FROM birthday_coupons WHERE id = ?")
+    .bind(booking.birthday_coupon_id)
+    .first<{ user_id: number }>();
+  return coupon?.user_id === userId;
+}
+
 /** Recomputes a session's status from current confirmed bookings. Status normally only
  * advances (scheduled -> confirmed/full); studio cancellations and completion are handled by
  * their own explicit actions, never overwritten here (section 4, 9). `allowDowngrade` is for an
@@ -346,7 +356,9 @@ export async function previewCancellation(
   params: { bookingId: number; actingUserId: number }
 ): Promise<BookingResult<{ penalty: CancellationPenalty; windowMinutes: number }>> {
   const booking = await getBookingRow(env, params.bookingId);
-  if (!booking || booking.user_id !== params.actingUserId) return { ok: false, status: 404, error: "Booking not found" };
+  if (!booking || !(await memberMayManage(env, booking, params.actingUserId))) {
+    return { ok: false, status: 404, error: "Booking not found" };
+  }
   const session = await getSessionById(env, booking.class_session_id);
   if (!session) return { ok: false, status: 404, error: "Class not found" };
   const penalty = (await cancellationPenaltyApplies(env, session)) ? await penaltyKindFor(env, booking) : "none";
@@ -360,7 +372,7 @@ export async function cancelBooking(
 ): Promise<BookingResult<{ status: string; creditRefunded: boolean; penalty: CancellationPenalty }>> {
   const booking = await getBookingRow(env, params.bookingId);
   if (!booking) return { ok: false, status: 404, error: "Booking not found" };
-  if (!params.isAdmin && booking.user_id !== params.actingUserId) {
+  if (!params.isAdmin && !(await memberMayManage(env, booking, params.actingUserId))) {
     return { ok: false, status: 403, error: "Not your booking" };
   }
   if (booking.status !== "confirmed") {

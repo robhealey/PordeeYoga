@@ -148,6 +148,7 @@ export interface MemberRow {
   notes?: string | null;
   role: string;
   created_at: string;
+  guest_of_user_id?: number | null; // a friend brought with a member's birthday coupon (no account)
 }
 
 /** Where a member stands package-wise in the admin member list. */
@@ -167,10 +168,22 @@ export interface MemberDetail {
   memberPackages: MemberPackageRow[];
   packageEligibility: PackageEligibilityRow[];
   bookingHistory: (BookingAddedInfo & { id: number; class_name: string; start_time: string })[];
-  birthdayCoupons: { id: number; status: string; issued_at: string; expires_at: string }[];
+  birthdayCoupons: AdminBirthdayCoupon[];
   renewalHistory: unknown[];
   expiryExtensions: ExpiryExtensionRow[];
   stats: { totalBookings: number; bookingsLast30Days: number };
+}
+
+export interface AdminBirthdayCoupon {
+  id: number;
+  status: "active" | "used" | "expired";
+  issued_at: string;
+  expires_at: string;
+  birthday_year: number | null; // the birthday it was issued for; null = an extra coupon
+  used_by_name: string | null;
+  used_for_guest: number;
+  used_class_name: string | null;
+  used_class_start: string | null;
 }
 
 /** A member's standing for one members-only package (e.g. 1 Month (Renewal)). */
@@ -209,6 +222,7 @@ export interface PackageCatalogRow {
   shared: number;
   one_time_per_person: number;
   max_per_member: number | null; // purchases allowed per member; null = no limit
+  birthday_discount: number; // 1 = birthday discount applies in the member's birth month
   active: number;
   sort_order: number;
   sale_starts_at: string | null; // UTC ISO
@@ -392,7 +406,17 @@ export const adminApi = {
     request<{ ok: true }>(`/members/${memberId}/package-eligibility/${packageId}`, { method: "PUT", body: JSON.stringify(body) }),
   clearPackageEligibility: (memberId: number, packageId: number) =>
     request<{ ok: true }>(`/members/${memberId}/package-eligibility/${packageId}`, { method: "DELETE" }),
-  issueBirthdayCoupon: (id: number) => request<{ coupon: unknown }>(`/members/${id}/birthday-coupon`, { method: "POST" }),
+  issueBirthdayCoupon: (id: number, expiresOn?: string) =>
+    request<{ coupon: unknown }>(`/members/${id}/birthday-coupon`, { method: "POST", body: JSON.stringify({ expiresOn: expiresOn || null }) }),
+  setBirthdayCouponExpiry: (couponId: number, expiresOn: string) =>
+    request<{ coupon: unknown }>(`/birthday-coupons/${couponId}`, { method: "PATCH", body: JSON.stringify({ expiresOn }) }),
+  deleteBirthdayCoupon: (couponId: number) => request<{ ok: true }>(`/birthday-coupons/${couponId}`, { method: "DELETE" }),
+  /** Book a class with a member's coupon; `guestName` books it for a friend without an account. */
+  bookBirthdayCoupon: (couponId: number, classSessionId: number, guestName?: string) =>
+    request<{ booking: { id: number } }>(`/birthday-coupons/${couponId}/book`, {
+      method: "POST",
+      body: JSON.stringify({ classSessionId, guestName: guestName || null }),
+    }),
   addMemberBooking: (
     memberId: number,
     body: { classSessionId: number; memberPackageId?: number | null; status?: "confirmed" | "attended" | "no_show" }

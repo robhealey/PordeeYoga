@@ -18,8 +18,17 @@ export function Privacy() {
         </li>
         <li>
           <strong>Booking &amp; membership data</strong> — the classes you book or waitlist, the
-          packages and credits you purchase, and any phone number or date of birth you choose to add
-          to your profile.
+          packages and credits you purchase, and any phone number you choose to give us.
+        </li>
+        <li>
+          <strong>Birth month</strong>: if you tell us your birthday, the studio records the month
+          on your profile (and the year, if you give it). We don&apos;t keep your full date of birth.
+          It&apos;s optional, and you can ask us to remove it at any time.
+        </li>
+        <li>
+          <strong>Friends you bring</strong>: if you use your birthday coupon for a friend, we keep
+          the name you give us for them, so they appear on the class list. Your friend doesn&apos;t
+          need an account, and we don&apos;t collect anything else about them.
         </li>
         <li>
           <strong>Payment data</strong> — package purchases and renewals are processed by our payment
@@ -32,6 +41,7 @@ export function Privacy() {
       <ul className="list-disc pl-5 space-y-1">
         <li>To manage your bookings, class credits, waitlist position, and package renewals.</li>
         <li>To send you payment confirmations, waitlist spot alerts, and class cancellation notices via LINE messaging.</li>
+        <li>To give you birthday offers in your birth month, such as a free class coupon or a discount on selected packages, and to tell you about them on LINE.</li>
         <li>To process package payments and refunds through Omise.</li>
         <li>To run the studio&apos;s day-to-day operations, such as class attendance records.</li>
       </ul>

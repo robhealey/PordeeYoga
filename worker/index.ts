@@ -13,6 +13,8 @@ import { markEndedClassesAttended } from "./lib/bookings.ts";
 import { getRenewalGraceDays } from "./lib/renewals.ts";
 import { startPackagesPastActivationDeadline } from "./lib/packages.ts";
 import { sendPackageExpiryReminders } from "./lib/expiryReminders.ts";
+import { issueDueBirthdayCoupons } from "./lib/birthday.ts";
+import { expireBirthdayCoupons } from "./lib/coupons.ts";
 import type { Env } from "./env.d.ts";
 
 const app = new Hono<AppEnv>();
@@ -77,11 +79,14 @@ export default {
         const waitlistExpired = await expireStaleNotifications(env);
         const attendedBookings = await markEndedClassesAttended(env);
         const expiryReminders = await sendPackageExpiryReminders(env);
+        const expiredCoupons = await expireBirthdayCoupons(env);
+        const birthdayCoupons = await issueDueBirthdayCoupons(env);
         console.log(
           `cron: expired ${expiredPurchases} pending purchases, started ${startedPackages} packages past activation deadline, ` +
             `expired ${expiredPackages} past-due packages, ` +
             `${waitlistExpired} stale waitlist claims, marked ${attendedBookings} bookings attended, ` +
-            `sent ${expiryReminders} package expiry reminders`
+            `sent ${expiryReminders} package expiry reminders, expired ${expiredCoupons} birthday coupons, ` +
+            `issued ${birthdayCoupons} birthday coupons`
         );
       })()
     );
